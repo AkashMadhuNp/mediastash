@@ -28,8 +28,21 @@ final class CacheEntry {
       sizeBytes: sizeBytes,
       createdAt: now,
       lastAccessedAt: now,
-      expiresAt: ttl == null ? null : now.add(ttl),
+      expiresAt: ttl == null ? null : _expiry(now, ttl),
     );
+  }
+
+  /// The last instant a [DateTime] can hold.
+  static const _latestMicros = 8640000000000000000;
+
+  /// [now] plus [ttl], or null if that is past what a [DateTime] can hold.
+  static DateTime? _expiry(DateTime now, Duration ttl) {
+    // Subtracting from the limit cannot overflow. Adding to [now] could.
+    if (ttl > Duration.zero &&
+        now.microsecondsSinceEpoch > _latestMicros - ttl.inMicroseconds) {
+      return null;
+    }
+    return now.add(ttl);
   }
 
   /// The cache key.

@@ -47,6 +47,10 @@ final class CacheConfig {
   }
 
   /// Most encoded bytes kept in memory. Zero turns the memory cache off.
+  ///
+  /// A single item may use at most a quarter of this, rounded down, so that
+  /// one large file cannot push everything else out. Larger items are not
+  /// kept in memory, and a budget under 4 bytes therefore keeps nothing.
   final int maxMemoryBytes;
 
   /// Most bytes of cached media kept on disk.

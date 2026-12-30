@@ -2,7 +2,8 @@
 
 ## Status (30 Dec 2026)
 
-Phase 2 is complete. Phase 3 has not started. Nothing is cached yet.
+Phase 3 is complete. Phase 4 has not started. The memory cache is internal, so
+the public API cannot cache anything yet.
 
 ## Completed phases
 
@@ -11,6 +12,9 @@ Phase 2 is complete. Phase 3 has not started. Nothing is cached yet.
   `CacheException` with six subtypes, internal `CacheEntry` and
   `InvalidationTracker`, tests, README, CHANGELOG, MIT licence,
   `doc/design.md`.
+- Phase 3: internal `MemoryCache` (LRU by bytes, expiry, per-entry limit,
+  copies on write and read-only views on read), and a fix for `CacheEntry`
+  throwing on a very large TTL.
 
 ## Architecture decisions
 
@@ -22,13 +26,18 @@ Phase 2 is complete. Phase 3 has not started. Nothing is cached yet.
 - Exception text omits URL query, fragment and user info.
 - `http`, `crypto` and `path` are added in the phase that first uses them.
 - Cancellation and removal rules are in [doc/design.md](doc/design.md).
+- One item may use at most `maxMemoryBytes ~/ 4`, so budgets under 4 bytes
+  keep nothing in memory.
+- Empty content is not held in memory.
+- A TTL ending after the last date `DateTime` can hold means no expiry.
+- LRU order comes from map insertion order, so there is no separate policy file.
 
 ## Test results (30 Dec 2026, Windows)
 
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 17 passed | 17 passed |
+| `dart test` | 43 passed | 43 passed |
 | `dart format` | applied | no changes needed |
 
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
@@ -37,7 +46,10 @@ Phase 2 is complete. Phase 3 has not started. Nothing is cached yet.
 
 ## Known limitations
 
-- No caching, downloading or eviction yet.
+- No disk caching or downloading yet.
+- The memory budget counts content bytes only, not keys or bookkeeping.
+- Stale entries occupy memory until read, evicted or removed by
+  `removeExpired()`.
 - With the lowest allowed dependency versions (`dart pub downgrade`) on Dart
   3.5.0, analysis passes but the test runner does not compile, because
   `pub_semver` 2.0.0 (a transitive dev dependency) uses `FallThroughError`.
@@ -47,7 +59,6 @@ Phase 2 is complete. Phase 3 has not started. Nothing is cached yet.
 
 ## Remaining tasks
 
-- Phase 3: memory cache with LRU and TTL.
 - Phase 4: disk cache, atomic writes, recovery.
 - Phase 5: fetcher, single-flight, public facade.
 - Phase 6: concurrency, timeout, retry, `CancelToken`.
