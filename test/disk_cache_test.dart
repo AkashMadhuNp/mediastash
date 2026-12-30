@@ -139,6 +139,22 @@ void main() {
       expect(names(layout.temp), isEmpty);
     });
 
+    for (final expected in [0, null]) {
+      test('empty content is empty on an over-budget cache, length $expected',
+          () async {
+        var cache = await open(maxBytes: 10);
+        await cache.write('a', of(filled(6)));
+        await cache.write('b', of(filled(4)));
+        await closeInTime(cache);
+        cache = await open(maxBytes: 3);
+        expect(
+          await cache.write('a', of(<int>[]), expectedLength: expected),
+          WriteOutcome.empty,
+        );
+        expect(await cache.read('a'), isNull);
+      });
+    }
+
     test('a wrong length keeps the older entry', () async {
       final cache = await open();
       await cache.write('a', of([1]));

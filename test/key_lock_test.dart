@@ -51,6 +51,21 @@ void main() {
     expect(log.skip(3), ['end x', 'start 2', 'end 2']);
   });
 
+  test('reports a key as busy while work is queued or exclusive work runs',
+      () async {
+    final gate = Completer<void>();
+    expect(lock.isBusy('a'), isFalse);
+    final keyed = lock.withKey('a', step('1', gate.future));
+    expect(lock.isBusy('a'), isTrue);
+    expect(lock.isBusy('b'), isFalse);
+    final alone = lock.exclusive(step('x'));
+    expect(lock.isBusy('b'), isTrue);
+    gate.complete();
+    await Future.wait([keyed, alone]);
+    expect(lock.isBusy('a'), isFalse);
+    expect(lock.isBusy('b'), isFalse);
+  });
+
   test('a failure does not block the queue', () async {
     final failed = lock.withKey<void>('a', () async => throw StateError('no'));
     final next = lock.withKey('a', step('1'));

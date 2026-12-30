@@ -7,6 +7,7 @@ import 'dart:async';
 final class KeyLock {
   final Map<String, Future<void>> _tails = {};
   Future<void> _barrier = Future<void>.value();
+  int _exclusivePending = 0;
 
   /// Runs [action] after earlier work on [key] and earlier exclusive work.
   Future<T> withKey<T>(String key, Future<T> Function() action) async {
@@ -28,13 +29,18 @@ final class KeyLock {
     final done = Completer<void>();
     _barrier = done.future;
     _tails.clear();
+    _exclusivePending++;
     try {
       await Future.wait(previous);
       return await action();
     } finally {
+      _exclusivePending--;
       done.complete();
     }
   }
+
+  /// Whether new work on [key] would have to wait.
+  bool isBusy(String key) => _exclusivePending > 0 || _tails.containsKey(key);
 
   /// Keys with work running or waiting.
   int get busyKeys => _tails.length;

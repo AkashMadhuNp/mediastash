@@ -1,6 +1,7 @@
 # Design rules
 
-These bind the later phases. Only the building blocks exist so far.
+These bind the later phases. The caches exist internally; there is no public
+API, networking or cancellation token yet.
 
 ## Cancellation
 
@@ -154,10 +155,76 @@ subfolders is a link or junction.
   call. Leases (Phase 7) address this.
 - **Platforms.** Tested on Windows only.
 
+## Memory over disk
+
+`lib/src/tiered/tiered_cache.dart`, internal.
+
+**Rule:** disk is the source of truth. Memory only holds content that disk has
+committed, so the two cannot disagree about a value.
+
+A write drops the memory copy, writes to disk, and fills memory again only if
+the answer is `stored`.
+
+| Case | Memory | Disk | Caller sees |
+|---|---|---|---|
+| Both accept | New | New | `stored` |
+| Too large for memory | Nothing | New | `stored` |
+| `tooLarge` or `full` on disk | Nothing; the older value returns on the next read | Older | That outcome |
+| Disk could not commit | Nothing; as above | Older | `CacheStorageException` |
+| Empty content | Nothing | Nothing | `empty` |
+| Memory itself fails after the commit | Nothing | New | The error |
+
+So while disk has no room, new content is not cached anywhere, even if it would
+fit in memory. Eviction (Phase 7) makes that rare.
+
+### Reading
+
+Memory, then disk. A disk hit is copied into memory with the expiry it has on
+disk. A memory hit is returned at once unless earlier work on the key is still
+queued, so operations on one key take effect in call order.
+
+A memory hit does not check the disk again. Files changed from outside while the
+cache is open are not noticed until the memory copy goes.
+
+### Shared loads
+
+`getOrLoad(key, load)` shares one lookup and one `load` among all callers of a
+key. `load` runs without a lock. Errors reach every caller, including those in
+other error zones, and are not cached.
+
+`put`, `remove` and `clear` mark a running load as superseded: it stores
+nothing, later callers do not join it, and its callers still receive what it
+loaded. This holds even if the `put` then fails or is refused.
+
+### Disk failures
+
+`get` and `put` throw. `remove` and `clear` throw and the entries that could not
+be removed stay. `getOrLoad` still returns the content: a failed read counts as
+a miss, and a failed read or store is reported in `storageError`.
+
+### Closing
+
+Callers waiting on `getOrLoad` fail with `CacheClosedException`. `get`, `put`,
+`remove` and `clear` already called finish. A running loader cannot be
+interrupted; it is not waited for and its result is ignored. A waiting caller
+fails even if disk already has the content. If the directory cannot be released,
+every caller of `close` gets the same `CacheStorageException`.
+
+### Locks
+
+This layer's per-key lock is always taken before the disk cache's, and the disk
+cache never calls back, so they cannot deadlock.
+
+### Limits
+
+- A loader that asks for its own key with `getOrLoad` waits for itself.
+- A loader that returns a future created in another error zone never completes
+  if that future fails, as with any Dart future.
+- A loader that never finishes keeps its callers waiting until `close`, and its
+  key joined to it until `put`, `remove` or `clear`. Timeouts are Phase 6.
+- The number of loads for different keys is not limited. Limits are Phase 6.
+
 ## Open points
 
 - What `acquireFile` returns for removal rule 3, where nothing was stored. The
   disk cache currently deletes the temporary file. Decide in Phase 7.
-- A write answering `tooLarge` or `full` keeps the older disk entry, while the
-  memory cache drops its older copy of a rejected item. The facade must not let
-  the two disagree. Decide in Phase 5.

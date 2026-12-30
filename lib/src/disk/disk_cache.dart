@@ -18,7 +18,8 @@ enum WriteOutcome {
   /// The content is stored.
   stored,
 
-  /// The key was removed while writing, so nothing was stored.
+  /// The write was overtaken, for example by a removal of its key or by a newer
+  /// write, so nothing was stored.
   discarded,
 
   /// There was no content. Any older entry was removed.
@@ -100,6 +101,10 @@ final class DiskCache {
   /// Called at each [WriteStep].
   @visibleForTesting
   Future<void> Function(WriteStep step)? onStep;
+
+  /// Called after [close] releases the lock file.
+  @visibleForTesting
+  Future<void> Function()? onRelease;
 
   /// Opens the cache inside [directory] and repairs what an earlier run left.
   static Future<DiskCache> open(
@@ -255,7 +260,10 @@ final class DiskCache {
     await Future.wait([for (final write in writes) write.finished.future]);
     await _lock.exclusive(() async {
       try {
-        await _lockHandle.close();
+        await _storage('Could not release the cache directory', () async {
+          await _lockHandle.close();
+          await onRelease?.call();
+        });
       } finally {
         _openDirectories.remove(_identity);
       }
@@ -337,6 +345,8 @@ final class DiskCache {
 
   /// Why [more] bytes may not be written after [written], or null if they may.
   WriteOutcome? _refusal(int written, int more) {
+    // No bytes always fit, even when a smaller budget has left no room.
+    if (more <= 0) return null;
     // Subtracting cannot overflow, unlike adding.
     if (more > maxBytes - written) return WriteOutcome.tooLarge;
     if (more >
