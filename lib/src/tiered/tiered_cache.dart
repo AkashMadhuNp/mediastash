@@ -30,8 +30,9 @@ typedef CacheResult = ({
 
 /// Memory over disk, behaving as one cache.
 ///
-/// Disk is the source of truth: memory only ever holds content that disk has
-/// committed. Operations on one key take effect in the order they are called.
+/// Disk is the source of truth: memory only ever takes content that disk has
+/// committed, and may keep it after disk has evicted it. Operations on one key
+/// take effect in the order they are called.
 ///
 /// Locks are always taken here first and then inside [DiskCache], which never
 /// calls back, so the two cannot deadlock.
@@ -84,6 +85,7 @@ final class TieredCache {
         diskHits: _diskHits,
         misses: _misses,
         evictions: _memory.evictions,
+        diskEvictions: _disk.evictions,
         memoryBytes: _memory.sizeBytes,
         diskBytes: _disk.sizeBytes,
         diskEntries: _disk.length,
@@ -100,6 +102,7 @@ final class TieredCache {
       final held = _memory.get(key);
       if (held != null) {
         _memoryHits++;
+        _disk.touch(key);
         return held;
       }
     }
@@ -141,6 +144,7 @@ final class TieredCache {
       final held = _memory.get(key);
       if (held != null) {
         _memoryHits++;
+        _disk.touch(key);
         return _result(held, CacheSource.memory);
       }
     }
@@ -337,7 +341,10 @@ final class TieredCache {
   /// releases the disk.
   Future<({Uint8List bytes, CacheSource source})?> _lookup(String key) async {
     final held = _memory.get(key);
-    if (held != null) return (bytes: held, source: CacheSource.memory);
+    if (held != null) {
+      _disk.touch(key);
+      return (bytes: held, source: CacheSource.memory);
+    }
     final stored = await _disk.read(key);
     if (stored == null) return null;
     // The entry keeps the expiry it has on disk.
@@ -351,23 +358,34 @@ final class TieredCache {
   /// Writes through to disk. Must run under the key's lock.
   Future<WriteOutcome> _store(String key, Uint8List bytes) async {
     // Dropped first, so that no outcome or failure can leave memory stale.
-    _memory.remove(key);
+    final older = _memory.take(key);
+    var replaced = false;
     final expiresAt = CacheEntry.stored(
       key: key,
       sizeBytes: bytes.length,
       now: _clock(),
       ttl: _ttl,
     ).expiresAt;
-    final outcome = await _disk.write(
-      key,
-      Stream.value(bytes),
-      expiresAt: expiresAt,
-      expectedLength: bytes.length,
-    );
-    if (outcome == WriteOutcome.stored) {
-      _memory.put(key, bytes, expiresAt: expiresAt);
+    try {
+      final outcome = await _disk.write(
+        key,
+        Stream.value(bytes),
+        expiresAt: expiresAt,
+        expectedLength: bytes.length,
+      );
+      replaced =
+          outcome == WriteOutcome.stored || outcome == WriteOutcome.empty;
+      if (outcome == WriteOutcome.stored) {
+        _memory.put(key, bytes, expiresAt: expiresAt);
+      }
+      return outcome;
+    } finally {
+      // Refused or failed: memory may be the only place left with the older
+      // content, if disk evicted it. Where disk has an entry, that one counts.
+      if (!replaced && older != null && !_disk.contains(key)) {
+        _memory.put(key, older.bytes, expiresAt: older.expiresAt);
+      }
     }
-    return outcome;
   }
 
   /// Stops a running load of [key] from storing, and from being joined.

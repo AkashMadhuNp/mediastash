@@ -83,8 +83,16 @@ wants it.
 `getOrFetch` still returns it. `isCached` is false if it did not fit, the disk
 failed (see `storageError`), or the key was changed while it downloaded.
 
-**Nothing is evicted yet.** A full disk cache stores nothing new until you call
-`remove`, `clear` or `removeExpired`.
+### Eviction
+
+When the disk cache is full, stale entries are removed first, then the least
+recently used, until the new content fits. `stats.diskEvictions` counts the
+fresh ones. An evicted entry can still be answered from memory until it leaves
+that too.
+
+Room is made before the content is written, so entries can be evicted even
+though the new content ends up not stored: the disk fails, the key is removed
+meanwhile, or a file that was to be evicted cannot be deleted.
 
 ## Errors
 
@@ -120,7 +128,7 @@ strings and user info.
 
 ## Not yet
 
-LRU eviction on disk, file access to cached content, resumed downloads, HLS,
+File access to cached content, resumed downloads, HLS,
 widgets and web support.
 
 The rules behind the behaviour are in [doc/design.md](doc/design.md).

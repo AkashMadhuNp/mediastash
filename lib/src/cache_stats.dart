@@ -9,6 +9,7 @@ final class CacheStats {
     this.diskHits = 0,
     this.misses = 0,
     this.evictions = 0,
+    this.diskEvictions = 0,
     this.memoryBytes = 0,
     this.diskBytes = 0,
     this.diskEntries = 0,
@@ -24,8 +25,12 @@ final class CacheStats {
   /// download already running.
   final int misses;
 
-  /// Entries removed to stay under a size limit.
+  /// Fresh entries dropped from memory to stay under its size limit.
   final int evictions;
+
+  /// Fresh entries dropped from disk to make room. Stale ones removed for the
+  /// same reason are not counted.
+  final int diskEvictions;
 
   /// Bytes currently held in memory.
   final int memoryBytes;
@@ -48,6 +53,7 @@ final class CacheStats {
   @override
   String toString() => 'CacheStats(memoryHits: $memoryHits, '
       'diskHits: $diskHits, misses: $misses, evictions: $evictions, '
+      'diskEvictions: $diskEvictions, '
       'memoryBytes: $memoryBytes, diskBytes: $diskBytes, '
       'diskEntries: $diskEntries)';
 }

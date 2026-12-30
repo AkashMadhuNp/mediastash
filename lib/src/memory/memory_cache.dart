@@ -91,6 +91,14 @@ final class MemoryCache {
     return true;
   }
 
+  /// Removes [key] and returns what was held, stale or not, to be [put] back.
+  ({Uint8List bytes, DateTime? expiresAt})? take(String key) {
+    final slot = _slots[key];
+    if (slot == null) return null;
+    remove(key);
+    return (bytes: slot.bytes, expiresAt: slot.entry.expiresAt);
+  }
+
   /// Removes [key]. Returns whether it was held.
   bool remove(String key) {
     final slot = _slots.remove(key);

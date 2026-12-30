@@ -41,6 +41,9 @@ typedef DiskContent = ({Uint8List bytes, DateTime? expiresAt});
 
 /// Cached content in files, safe to reopen after a crash.
 ///
+/// When new content of a known length does not fit, entries are evicted: stale
+/// ones first, then the least recently used.
+///
 /// A metadata rename is what commits an entry. Nothing here guarantees that a
 /// committed entry survives a power cut.
 ///
@@ -54,6 +57,9 @@ final class DiskCache {
   /// open within one process on every platform.
   static final Set<String> _openDirectories = {};
 
+  /// How often a use is written to disk. [close] writes the rest.
+  static const _recencyWriteInterval = Duration(minutes: 1);
+
   static const _renameDelays = [
     Duration(milliseconds: 10),
     Duration(milliseconds: 50),
@@ -61,7 +67,8 @@ final class DiskCache {
 
   final DiskLayout _layout;
 
-  /// The most content bytes on disk, counting writes in progress.
+  /// The most content bytes on disk, counting writes in progress and files
+  /// that are no longer entries but still there.
   final int maxBytes;
 
   final InvalidationTracker _invalidations;
@@ -71,12 +78,36 @@ final class DiskCache {
   final KeyLock _lock = KeyLock();
 
   final Map<String, DiskMetadata> _index = {};
+
+  /// When each entry was last used, least recently used first.
+  final Map<String, DateTime> _recency = {};
+
+  /// The use time each data file carries, to know what is left to write.
+  final Map<String, DateTime> _written = {};
+
+  /// Held while space is found and reserved, so that writers take turns.
+  final KeyLock _space = KeyLock();
+
+  /// Files that could not be deleted, with the bytes they take up.
+  final Map<String, int> _stuck = {};
+
+  /// Writes in progress for each hash. Their entries are not evicted.
+  final Map<String, int> _writing = {};
+
+  /// The entry about to be evicted, and whether it was used meanwhile.
+  String? _victim;
+  bool _victimUsed = false;
   final Map<String, int> _held = {};
   final Set<_ActiveWrite> _writes = {};
   int _sizeBytes = 0;
   int _heldBytes = 0;
   int _pendingBytes = 0;
   int _stuckBytes = 0;
+  int _removingBytes = 0;
+
+  /// Completed when a file counted in [_removingBytes] has been dealt with.
+  Completer<void>? _removal;
+  int _evictions = 0;
   Future<void>? _closing;
 
   /// Called at each [WriteStep].
@@ -86,6 +117,15 @@ final class DiskCache {
   /// Called after [close] releases the lock file.
   @visibleForTesting
   Future<void> Function()? onRelease;
+
+  /// Called before an entry or one of its files is deleted. Throwing a
+  /// [FileSystemException] makes the deletion fail.
+  @visibleForTesting
+  Future<void> Function(File file)? onDelete;
+
+  /// Called once an entry is chosen for eviction, before its lock is taken.
+  @visibleForTesting
+  void Function(String hash)? onVictim;
 
   /// Opens the cache inside [directory] and repairs what an earlier run left.
   static Future<DiskCache> open(
@@ -133,6 +173,11 @@ final class DiskCache {
         for (final size in recovered.held.values) {
           cache._heldBytes += size;
         }
+        for (final MapEntry(key: path, value: size)
+            in recovered.stuck.entries) {
+          cache._markStuck(File(path), size);
+        }
+        await cache._loadRecency();
         return cache;
       });
     } catch (_) {
@@ -148,10 +193,27 @@ final class DiskCache {
   /// Entries that can be served, including stale ones not yet dropped.
   int get length => _index.length;
 
+  /// Fresh entries dropped to make room.
+  int get evictions => _evictions;
+
+  /// Whether there is an entry for [key], fresh or not.
+  bool contains(String key) => _index.containsKey(_checkedHash(key));
+
+  /// Marks the entry for [key] as just used, if there is one. For a use that
+  /// did not come through this class, such as a hit in memory.
+  void touch(String key) {
+    final hash = _checkedHash(key);
+    if (_index.containsKey(hash)) _use(hash);
+  }
+
   /// The entry for [key], or null if there is none or it is stale.
   Future<DiskEntry?> lookup(String key) async {
     final hash = _checkedHash(key);
-    return _lock.withKey(hash, () => _fresh(hash));
+    return _lock.withKey(hash, () async {
+      final entry = await _fresh(hash);
+      if (entry != null) _use(hash);
+      return entry;
+    });
   }
 
   /// The content for [key] read into memory, or null.
@@ -162,6 +224,7 @@ final class DiskCache {
       if (entry == null) return null;
       final bytes = await _storage(
           'Could not read an entry', () => entry.file.readAsBytes());
+      _use(hash);
       return (bytes: bytes, expiresAt: entry.expiresAt);
     });
   }
@@ -184,11 +247,22 @@ final class DiskCache {
     final active = _ActiveWrite();
     _writes.add(active);
     try {
+      // Counted between evictions, not during one: an entry that became
+      // protected part way could leave earlier evictions for nothing.
+      await _space.exclusive(() async {
+        _writing[hash] = (_writing[hash] ?? 0) + 1;
+      });
       return await _write(hash, content, active, (ticket ?? ownTicket)!,
           expiresAt, expectedLength);
     } finally {
       if (ownTicket != null) _invalidations.release(ownTicket);
       _writes.remove(active);
+      final others = _writing[hash]! - 1;
+      if (others == 0) {
+        _writing.remove(hash);
+      } else {
+        _writing[hash] = others;
+      }
       active.finished.complete();
     }
   }
@@ -263,6 +337,9 @@ final class DiskCache {
     }
     await Future.wait([for (final write in writes) write.finished.future]);
     await _lock.exclusive(() async {
+      for (final hash in _index.keys.toList()) {
+        await _writeRecency(hash);
+      }
       try {
         await _storage('Could not release the cache directory', () async {
           await _lockHandle.close();
@@ -282,12 +359,17 @@ final class DiskCache {
     DateTime? expiresAt,
     int? expectedLength,
   ) async {
-    if (expectedLength != null) {
-      final refusal = _refusal(0, expectedLength);
-      if (refusal != null) {
+    var reserved = 0;
+    if (expectedLength != null && expectedLength > 0) {
+      var granted = false;
+      try {
+        final refusal = await _reserve(hash, expectedLength, active, ticket);
+        if (refusal != null) return refusal;
+        granted = true;
+        reserved = expectedLength;
+      } finally {
         // Listen and cancel, so that the source can release its resources.
-        unawaited(content.listen(null).cancel());
-        return refusal;
+        if (!granted) unawaited(content.listen(null).cancel());
       }
     }
 
@@ -295,18 +377,23 @@ final class DiskCache {
     final source = StreamIterator(content);
     RandomAccessFile? output;
     var written = 0;
-    var reserved = 0;
     try {
       output = await _storage('Could not create a temporary file',
           () => temp.open(mode: FileMode.writeOnly));
       while (await active.next(source)) {
         final chunk = source.current;
-        final refusal = _refusal(written, chunk.length);
-        if (refusal != null) return refusal;
-        // Reserve before awaiting, so parallel writes see each other.
-        written += chunk.length;
-        reserved += chunk.length;
-        _pendingBytes += chunk.length;
+        final end = written + chunk.length;
+        final extra = end - reserved;
+        if (extra > 0) {
+          // Only content of unknown or understated length gets here. Nothing
+          // is evicted for it, as its size is not known.
+          if (end > maxBytes) return WriteOutcome.tooLarge;
+          if (extra > _freeBytes) return WriteOutcome.full;
+          // Reserve before awaiting, so parallel writes see each other.
+          reserved += extra;
+          _pendingBytes += extra;
+        }
+        written = end;
         await _storage(
             'Could not write an entry', () => output!.writeFrom(chunk));
       }
@@ -337,27 +424,185 @@ final class DiskCache {
     } finally {
       // Not awaited: cancelling a stalled generator never completes.
       source.cancel().ignore();
-      _pendingBytes -= reserved;
       try {
         await output?.close();
       } on FileSystemException {
         // The original error matters more.
       }
-      await _discard(temp);
+      // The space is given back only once the file is gone.
+      if (!await _discard(temp)) _markStuck(temp, written);
+      _pendingBytes -= reserved;
     }
   }
 
-  /// Why [more] bytes may not be written after [written], or null if they may.
-  WriteOutcome? _refusal(int written, int more) {
-    // No bytes always fit, even when a smaller budget has left no room.
-    if (more <= 0) return null;
-    // Subtracting cannot overflow, unlike adding.
-    if (more > maxBytes - written) return WriteOutcome.tooLarge;
-    if (more >
-        maxBytes - _sizeBytes - _heldBytes - _stuckBytes - _pendingBytes) {
-      return WriteOutcome.full;
+  /// What is left of [maxBytes]. Negative after the budget was lowered.
+  int get _freeBytes =>
+      maxBytes -
+      _sizeBytes -
+      _heldBytes -
+      _stuckBytes -
+      _removingBytes -
+      _pendingBytes;
+
+  /// Reserves [length] bytes, evicting if needed. Returns why it could not, or
+  /// null once reserved.
+  Future<WriteOutcome?> _reserve(
+    String hash,
+    int length,
+    _ActiveWrite active,
+    WriteTicket ticket,
+  ) async {
+    if (length > maxBytes) return WriteOutcome.tooLarge;
+    return _space.exclusive(() async {
+      // A write that will be discarded must not cost other entries.
+      if (length > _freeBytes) {
+        await _makeRoom(length, active, ticket);
+      }
+      if (active.aborted) throw const CacheClosedException();
+      if (length > _freeBytes) {
+        return ticket.isValid ? WriteOutcome.full : WriteOutcome.discarded;
+      }
+      // Nothing is awaited since the check, so no one else can take this.
+      _pendingBytes += length;
+      return null;
+    });
+  }
+
+  /// Evicts until [length] bytes are free. It stops, or does not start, when
+  /// evicting every entry still open to it would not be enough. Entries being
+  /// written are left alone. Files already being deleted are waited for first.
+  /// Must run under [_space].
+  Future<void> _makeRoom(
+      int length, _ActiveWrite active, WriteTicket ticket) async {
+    await _retryStuck();
+    final tried = <String>{};
+    final usedOnce = <String>{};
+    var evicted = false;
+    bool wanted() => length > _freeBytes && !active.aborted && ticket.isValid;
+    while (wanted()) {
+      var evictable = 0;
+      for (final MapEntry(:key, :value) in _index.entries) {
+        if (!tried.contains(key) && !_writing.containsKey(key)) {
+          evictable += value.sizeBytes;
+        }
+      }
+      // Checked every time: a file that would not go lowers what is possible.
+      if (length > _freeBytes + _removingBytes + evictable) return;
+      // Space on its way may be enough, so nothing is evicted before it is in.
+      if (_removingBytes > 0) {
+        await (_removal ??= Completer<void>()).future;
+        continue;
+      }
+      final victim = _nextVictim(tried);
+      if (victim == null) return;
+
+      _victim = victim;
+      _victimUsed = false;
+      onVictim?.call(victim);
+      await _lock.withKey(victim, () async {
+        final metadata = _index[victim];
+        // Removed, or no longer needed, while this waited its turn.
+        if (metadata == null || !wanted() || _removingBytes > 0) return;
+        if (_victimUsed) {
+          if (usedOnce.add(victim)) return;
+          // In use every time. It stays only if nothing has gone yet; giving
+          // up on it later could leave the other evictions for nothing.
+          if (!evicted) {
+            tried.add(victim);
+            return;
+          }
+        }
+        tried.add(victim);
+        final stale = _isStale(metadata);
+        try {
+          if (await _drop(victim)) {
+            evicted = true;
+            if (!stale) _evictions++;
+          }
+        } on CacheStorageException {
+          // It stays an entry; the next one is tried.
+        }
+      });
+      _victim = null;
     }
-    return null;
+  }
+
+  /// The stale entry used longest ago, or failing that the entry used longest
+  /// ago, leaving out [excluded].
+  String? _nextVictim(Set<String> excluded) {
+    String? oldest;
+    for (final hash in _recency.keys) {
+      if (excluded.contains(hash) || _writing.containsKey(hash)) continue;
+      if (_isStale(_index[hash]!)) return hash;
+      oldest ??= hash;
+    }
+    return oldest;
+  }
+
+  bool _isStale(DiskMetadata metadata) {
+    final expiresAt = metadata.expiresAt;
+    return expiresAt != null && !_clock().isBefore(expiresAt);
+  }
+
+  void _use(String hash) {
+    if (hash == _victim) _victimUsed = true;
+    final now = _clock();
+    // Removed first, so that it moves to the most recently used end.
+    _recency.remove(hash);
+    _recency[hash] = now;
+    final written = _written[hash];
+    if (_closing == null &&
+        (written == null || now.difference(written) >= _recencyWriteInterval)) {
+      // Claimed now, so that a burst of hits queues one write.
+      _written[hash] = now;
+      unawaited(_lock.withKey(hash, () => _writeRecency(hash, force: true)));
+    }
+  }
+
+  /// Puts the time of last use on the data file, where it survives a restart.
+  /// Must run under the key's lock.
+  Future<void> _writeRecency(String hash, {bool force = false}) async {
+    final metadata = _index[hash];
+    final used = _recency[hash];
+    if (metadata == null || used == null) return;
+    if (!force && _written[hash] == used) return;
+    _written[hash] = used;
+    await _stamp(_layout.dataFile(metadata.dataName), used);
+  }
+
+  static Future<void> _stamp(File file, DateTime time) async {
+    try {
+      // Setting the time follows a link, which could lead anywhere.
+      final type = await FileSystemEntity.type(file.path, followLinks: false);
+      if (type != FileSystemEntityType.file) return;
+      await file.setLastModified(time);
+    } on FileSystemException {
+      // Recency only steers eviction; losing some of it is harmless.
+    }
+  }
+
+  /// Orders the recovered entries by the times on their data files, and by
+  /// creation where those are equal, as they have whole seconds only.
+  Future<void> _loadRecency() async {
+    final used = <String, DateTime>{};
+    for (final MapEntry(:key, :value) in _index.entries) {
+      try {
+        used[key] = await _layout.dataFile(value.dataName).lastModified();
+      } on FileSystemException {
+        used[key] = value.createdAt;
+      }
+    }
+    final order = used.keys.toList()
+      ..sort((a, b) {
+        final byUse = used[a]!.compareTo(used[b]!);
+        return byUse != 0
+            ? byUse
+            : _index[a]!.createdAt.compareTo(_index[b]!.createdAt);
+      });
+    for (final hash in order) {
+      _recency[hash] = used[hash]!;
+      _written[hash] = used[hash]!;
+    }
   }
 
   Future<void> _commit(
@@ -380,6 +625,7 @@ final class DiskCache {
     try {
       await _storage('Could not commit an entry', () async {
         await temp.rename(data.path);
+        await _stamp(data, metadata.createdAt);
         await onStep?.call(WriteStep.dataRenamed);
         await tempMeta.writeAsBytes(metadata.encode(), flush: true);
         await onStep?.call(WriteStep.metaWritten);
@@ -387,17 +633,24 @@ final class DiskCache {
         await _renameWithRetry(tempMeta, _layout.metaFile(hash).path);
         committed = true;
         _index[hash] = metadata;
+        _recency.remove(hash);
+        _recency[hash] = metadata.createdAt;
+        _written[hash] = metadata.createdAt;
         _sizeBytes += size - (old?.sizeBytes ?? 0);
+        // The old file takes up space until it is gone.
+        _removingBytes += old?.sizeBytes ?? 0;
         onCommitted();
         await onStep?.call(WriteStep.committed);
       });
     } finally {
       if (!committed) {
-        await _discard(data);
+        if (!await _discard(data)) _markStuck(data, size);
         await _discard(tempMeta);
+      } else if (old != null) {
+        // Also after an error, or eviction would wait for these bytes for ever.
+        await _discardData(old);
       }
     }
-    if (old != null) await _discardData(old);
     await _releaseHeld(hash, keep: metadata.dataName);
   }
 
@@ -461,6 +714,7 @@ final class DiskCache {
         return false;
       }
       try {
+        await onDelete?.call(meta);
         await meta.delete();
       } on PathNotFoundException {
         // Already gone.
@@ -469,8 +723,11 @@ final class DiskCache {
     });
     if (!ours) return false;
     final old = _index.remove(hash);
+    _recency.remove(hash);
+    _written.remove(hash);
     if (old != null) {
       _sizeBytes -= old.sizeBytes;
+      _removingBytes += old.sizeBytes;
       await _discardData(old);
     }
     await _releaseHeld(hash);
@@ -482,35 +739,62 @@ final class DiskCache {
   Future<void> _releaseHeld(String hash, {String? keep}) async {
     final size = _held.remove(hash);
     if (size == null) return;
-    _heldBytes -= size;
     try {
+      final kept = <File>[];
       await for (final entity in _layout.data.list(followLinks: false)) {
         final name = p.basename(entity.path);
         if (entity is File &&
             name != keep &&
-            DiskLayout.hashOfDataName(name) == hash) {
-          await _discard(entity);
+            DiskLayout.hashOfDataName(name) == hash &&
+            !await _discard(entity)) {
+          kept.add(entity);
         }
       }
+      for (final file in kept) {
+        _markStuck(file, await file.length());
+      }
+      _heldBytes -= size;
     } on FileSystemException {
-      // Recovery will remove them.
+      // They stay counted; recovery will deal with them.
     }
   }
 
-  /// Deletes a replaced or removed data file. One that stays because it is in
-  /// use still takes up space, so it keeps counting until the next open.
+  /// Deletes a replaced or removed data file, whose size is counted as being
+  /// removed. One that stays because it is in use is counted as stuck.
   Future<void> _discardData(DiskMetadata old) async {
-    if (!await _discard(_layout.dataFile(old.dataName))) {
-      _stuckBytes += old.sizeBytes;
+    final file = _layout.dataFile(old.dataName);
+    var gone = false;
+    try {
+      gone = await _discard(file);
+    } finally {
+      _removingBytes -= old.sizeBytes;
+      if (!gone) _markStuck(file, old.sizeBytes);
+      _removal?.complete();
+      _removal = null;
+    }
+  }
+
+  void _markStuck(File file, int size) {
+    _stuckBytes += size - (_stuck[file.path] ?? 0);
+    _stuck[file.path] = size;
+  }
+
+  /// Tries again to delete what was in use before.
+  Future<void> _retryStuck() async {
+    for (final path in _stuck.keys.toList()) {
+      if (await _discard(File(path))) _stuckBytes -= _stuck.remove(path) ?? 0;
     }
   }
 
   /// Deletes a regular file that no longer matters, and returns false if it is
   /// still there. Recovery deals with what is left.
-  static Future<bool> _discard(File file) async {
+  Future<bool> _discard(File file) async {
     try {
       final type = await FileSystemEntity.type(file.path, followLinks: false);
-      if (type == FileSystemEntityType.file) await file.delete();
+      if (type == FileSystemEntityType.file) {
+        await onDelete?.call(file);
+        await file.delete();
+      }
       return true;
     } on PathNotFoundException {
       return true;

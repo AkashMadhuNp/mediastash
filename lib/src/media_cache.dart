@@ -130,6 +130,9 @@ final class MediaCache {
   ///
   /// Throws [CacheStorageException] if disk could not store it, keeping the
   /// older content.
+  ///
+  /// Other entries are evicted to make room before the content is written, so
+  /// some may be gone even when this does not store it.
   Future<WriteOutcome> put(String key, Uint8List bytes) =>
       _cache.put(key, bytes);
 

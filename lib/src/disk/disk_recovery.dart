@@ -14,6 +14,10 @@ final class RecoveryResult {
   /// as bytes by hash. It is not served, but it does use disk space.
   final Map<String, int> held = {};
 
+  /// Files that should have been deleted but could not be, as bytes by path.
+  /// They use disk space.
+  final Map<String, int> stuck = {};
+
   /// Files deleted.
   int deleted = 0;
 }
@@ -46,9 +50,18 @@ Future<RecoveryResult> recover(DiskLayout layout) async {
     }
   }
 
+  Future<void> deleteOrCount(File file) async {
+    if (await delete(file)) return;
+    try {
+      result.stuck[file.path] = await file.length();
+    } on FileSystemException {
+      // Unknown size; it cannot be counted.
+    }
+  }
+
   for (final entity in temp) {
     if (entity is File && DiskLayout.isTempName(p.basename(entity.path))) {
-      await delete(entity);
+      await deleteOrCount(entity);
     }
   }
 
@@ -116,7 +129,7 @@ Future<RecoveryResult> recover(DiskLayout layout) async {
       }
       result.held[hash] = (result.held[hash] ?? 0) + size;
     } else {
-      await delete(file);
+      await deleteOrCount(file);
     }
   }
   return result;

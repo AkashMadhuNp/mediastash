@@ -58,7 +58,8 @@ final class CacheConfig {
   /// kept in memory, and a budget under 4 bytes therefore keeps nothing.
   final int maxMemoryBytes;
 
-  /// Most bytes of cached media kept on disk.
+  /// Most bytes of cached media kept on disk. Stale and then least recently
+  /// used entries are evicted to make room for new content.
   final int maxDiskBytes;
 
   /// How long an entry stays fresh after it is stored, or null for no expiry.

@@ -262,21 +262,21 @@ void main() {
   });
 
   group('when content cannot be stored', () {
-    test('a full disk still returns it', () async {
+    test('a full disk evicts to make room', () async {
       final cache = await open(disk: 4);
       await cache.put('other', bytes([1, 2])).soon;
       final media = await cache.getOrFetch(server.url()).soon;
       expect(media.bytes, [1, 2, 3]);
-      expect(media.isCached, isFalse);
-      expect(media.storageError, isNull);
-      expect(await cache.prefetch(server.url()).soon, isFalse);
-      expect(await cache.getBytes('other'), [1, 2]);
+      expect(media.isCached, isTrue);
+      expect(cache.stats.diskEvictions, 1);
+      expect((cache.stats.diskEntries, cache.stats.diskBytes), (1, 3));
     });
 
     test('content over the disk capacity is returned', () async {
       final cache = await open(disk: 2);
       final media = await cache.getOrFetch(server.url()).soon;
       expect((media.bytes.length, media.isCached), (3, false));
+      expect(await cache.prefetch(server.url()).soon, isFalse);
     });
 
     test('content too large for memory is still cached on disk', () async {

@@ -2,8 +2,8 @@
 
 ## Status (30 Dec 2026)
 
-Phase 6 is implemented and awaiting review: `MediaCache` caches and downloads.
-Phase 5 is committed locally and not pushed.
+Phase 7a (disk eviction) is implemented and awaiting review. Phase 6 is
+committed locally and not pushed. File leases (Phase 7b) have not started.
 
 ## Completed phases
 
@@ -24,6 +24,8 @@ Phase 5 is committed locally and not pushed.
 - Phase 6: public `MediaCache`, internal `Downloader`, `CancelToken`,
   cancellation per caller, `removeExpired`, `maxDownloadBytes` and
   `CacheTooLargeException`.
+- Phase 7a: disk eviction (stale first, then least recently used), recency
+  saved as file times, and `CacheStats.diskEvictions`.
 
 ## Architecture decisions
 
@@ -48,14 +50,17 @@ Phase 5 is committed locally and not pushed.
 - Phase 5 takes a loader callback. Networking is not part of it.
 - Downloads are buffered up to `maxDownloadBytes`, not streamed to disk.
 - Compressed responses are refused.
-- `acquireFile` waits for leases in Phase 7.
+- `acquireFile` waits for leases in Phase 7b.
+- Recency is the data file's modification time, not a metadata field.
+- Memory may keep an entry that disk has evicted.
+- Entries being written are not evicted.
 
 ## Test results (30 Dec 2026, Windows)
 
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 269 passed, none skipped | 269 passed |
+| `dart test` | 316 passed, none skipped | 316 passed |
 | `dart format` | applied | no changes needed |
 
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
@@ -80,8 +85,18 @@ Phase 5 is committed locally and not pushed.
   total download time limit.
 - Connection timeout is covered by `responseTimeout` and not tested on its own.
 - Real HTTPS servers, proxies and mobile platforms are not tested.
-- No disk eviction: a full disk cache refuses new content.
-- Disk access times are not recorded yet.
+- A file that cannot be deleted is found only by trying, so a write can evict
+  entries and still answer `full`.
+- Room is made before content is written, so a write that fails, or whose key
+  is removed, can have evicted entries for nothing.
+- Follow-up: an entry whose metadata is still being deleted (`remove`,
+  `removeExpired`) is not yet counted as space on its way. A write that needs
+  room just then can evict entries it did not need to. Found by reading the
+  code; not reproduced or tested.
+- Content of unknown length evicts nothing; `MediaCache` never writes any.
+- Recency is saved in whole seconds and at most once a minute per entry until
+  `close`.
+- Opening reads the time of every data file; not measured with large caches.
 - No power-loss guarantee, size-only integrity checks, and no support for use
   from several isolates.
 - The memory budget counts content bytes only, not keys or bookkeeping.
@@ -96,7 +111,7 @@ Phase 5 is committed locally and not pushed.
 
 ## Remaining tasks
 
-- Phase 7: disk eviction, expiry, leases.
+- Phase 7b: file leases.
 - Phase 8: invalidation and close races.
 - Phase 9: stress tests and benchmarks.
 - Phase 10: example app and documentation.

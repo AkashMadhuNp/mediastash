@@ -109,14 +109,54 @@ becomes `CacheStorageException`. Both keep the older entry.
 
 ### Capacity
 
-Stored entries and writes in progress together never exceed `maxBytes`. The
-check runs before each chunk is written. There is no eviction yet, so a full
-cache answers `full` until something is removed. Replacing an entry needs room
-for both versions.
+Stored entries, writes in progress and files not yet gone never take more than
+`maxBytes` together. A write of known length reserves all of it before it
+starts.
 
-Not counted: metadata (under 4 KiB an entry) and temporary files that could not
-be deleted. A data file that cannot be deleted stays counted until the next
-open.
+Not counted: metadata (under 4 KiB an entry) and metadata temporary files. A
+file that cannot be deleted stays counted until it can.
+
+### Eviction
+
+When new content of a known length does not fit, entries are evicted until it
+does: stale ones first, then the least recently used. `MediaCache` always knows
+the length. Content of unknown length evicts nothing and answers `full`.
+
+- Content over `maxBytes` is `tooLarge`, and nothing is evicted.
+- If evicting every open entry would not be enough, the answer is `full` and
+  nothing is evicted. This is checked again before each eviction.
+- Files already being deleted are waited for before anything is evicted or
+  refused.
+- Entries with a write in progress are never evicted, so a failed replacement
+  keeps the old value. Replacing an entry therefore needs room for both. This
+  covers writes still waiting their turn, so replacements made together can be
+  answered `full` where one after the other they would fit.
+- A write that arrives during an eviction counts as in progress only once that
+  eviction ends. Its old value may be evicted first.
+- An entry used just as it was chosen is passed over. Used again when next
+  chosen, it stays only if nothing has been evicted yet.
+- A file that cannot be deleted still counts; the next entry is tried. Stuck
+  files are tried again at the next eviction and the next open.
+- Writers take turns at finding and reserving space. A write that is removed
+  meanwhile stops evicting.
+- A budget lowered between runs is met at the next write that needs room.
+
+**Limit:** that a file cannot be deleted is found only by trying. On Windows,
+where a file in use cannot be deleted, a write can then evict entries and still
+answer `full`.
+
+Eviction happens before the content is written. Entries can therefore be gone
+although the new content is not stored: a key removed or cleared meanwhile
+(`discarded`), the cache closing, or content that cannot be written or
+committed (`CacheStorageException`).
+
+### Recency
+
+A read, a lookup, a write and a hit in memory count as use. The order is held in
+memory and saved as the modification time of each data file: when a use is over
+a minute after the last one saved, and on `close`. Those times have whole
+seconds, so within one second the older entry goes first after a restart. A
+crash loses the latest uses. Tools that rewrite file times change the order.
 
 ### Recovery
 
@@ -124,8 +164,8 @@ Runs on every `open`. All three folders are listed before anything is deleted.
 
 | Found | Action |
 |---|---|
-| Temporary file with our naming pattern | Delete |
-| Data file that no metadata refers to | Delete |
+| Temporary file with our naming pattern | Delete, or count it if it cannot be |
+| Data file that no metadata refers to | Delete, or count it if it cannot be |
 | Metadata pointing to a missing or wrong-sized file | Delete both |
 | Metadata that reads but is invalid | Delete it, and its data |
 | Metadata that cannot be read, or is a link or folder | Keep it and all data of its hash |
@@ -163,7 +203,7 @@ subfolders is a link or junction.
 - **Changes from outside while open.** Folders are checked for links at `open`
   only.
 - **Returned files.** A file from `lookup` can be replaced or removed by a later
-  call. Leases (Phase 7) address this.
+  call, or evicted. Leases (Phase 7b) address this.
 - **Platforms.** Tested on Windows only.
 
 ## Memory over disk
@@ -171,7 +211,9 @@ subfolders is a link or junction.
 `lib/src/tiered/tiered_cache.dart`, internal.
 
 **Rule:** disk is the source of truth. Memory only holds content that disk has
-committed, so the two cannot disagree about a value.
+committed, so the two cannot disagree about a value. Memory may keep an entry
+that disk has since evicted. It is still the latest value, and `put`, `remove`
+and `clear` drop it as usual.
 
 A write drops the memory copy, writes to disk, and fills memory again only if
 the answer is `stored`.
@@ -180,13 +222,13 @@ the answer is `stored`.
 |---|---|---|---|
 | Both accept | New | New | `stored` |
 | Too large for memory | Nothing | New | `stored` |
-| `tooLarge` or `full` on disk | Nothing; the older value returns on the next read | Older | That outcome |
-| Disk could not commit | Nothing; as above | Older | `CacheStorageException` |
+| `tooLarge` or `full` on disk | Nothing, or the older value if disk had evicted it | Older, unless evicted | That outcome |
+| Disk could not commit | As above | Older, unless evicted | `CacheStorageException` |
 | Empty content | Nothing | Nothing | `empty` |
 | Memory itself fails after the commit | Nothing | New | The error |
 
 So while disk has no room, new content is not cached anywhere, even if it would
-fit in memory. Eviction (Phase 7) makes that rare.
+fit in memory. Eviction makes that rare.
 
 ### Reading
 

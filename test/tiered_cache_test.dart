@@ -261,7 +261,7 @@ void main() {
 
     for (final (name, size, outcome) in [
       ('larger than the disk', 101, WriteOutcome.tooLarge),
-      ('not fitting beside what is there', 40, WriteOutcome.full),
+      ('not fitting beside the old value', 96, WriteOutcome.full),
     ]) {
       test('a replacement $name keeps the old value in both', () async {
         var cache = await open(memory: 1000);
@@ -275,13 +275,25 @@ void main() {
       });
     }
 
-    test('a new item the disk has no room for is not kept in memory either',
-        () async {
+    test('an entry evicted from disk may stay in memory', () async {
+      var cache = await open(memory: 1000, disk: 10);
+      await cache.put('a', bytes(8));
+      expect(await cache.put('b', bytes(5)), WriteOutcome.stored);
+      expect(cache.stats.diskEvictions, 1);
+      expect(await cache.get('a'), bytes(8));
+      await cache.close().soon;
+      cache = await open(memory: 1000, disk: 10);
+      expect(await cache.get('a'), isNull);
+      expect(await cache.get('b'), bytes(5));
+    });
+
+    test('a refused replacement keeps a value only memory holds', () async {
       final cache = await open(memory: 1000, disk: 10);
       await cache.put('a', bytes(8));
-      expect(await cache.put('b', bytes(5)), WriteOutcome.full);
-      expect(await cache.get('b'), isNull);
-      expect(cache.stats.memoryBytes, 8);
+      await cache.put('b', bytes(5));
+      expect(cache.stats.diskEntries, 1);
+      expect(await cache.put('a', bytes(11, 2)), WriteOutcome.tooLarge);
+      expect(await cache.get('a'), bytes(8));
     });
 
     test('empty content removes the entry from both', () async {
@@ -459,6 +471,37 @@ void main() {
       await expectation;
       expect(abandoned.isCancelled, isTrue);
     });
+  });
+
+  group('a memory hit protects the entry on disk', () {
+    for (final (name, hit) in <(String, Future<void> Function(TieredCache))>[
+      ('get', (c) => c.get('a')),
+      ('getOrLoad', (c) => c.getOrLoad('a', () => fail('not called'))),
+      (
+        'get behind queued work',
+        (c) async {
+          // While this waits, a get cannot take the fast path.
+          final sweeping = c.removeExpired();
+          final got = c.get('a');
+          await Future.wait([sweeping, got]);
+        }
+      ),
+    ]) {
+      test('through $name', () async {
+        var cache = await open(memory: 1000, disk: 10);
+        for (final key in ['a', 'b', 'c']) {
+          await cache.put(key, bytes(3));
+          now = now.add(const Duration(seconds: 2));
+        }
+        await hit(cache);
+        expect(cache.stats.memoryHits, greaterThan(0));
+        await cache.put('d', bytes(4));
+        await cache.close().soon;
+        cache = await open(memory: 1000, disk: 10);
+        expect(await cache.get('b'), isNull);
+        expect(await cache.get('a'), bytes(3));
+      });
+    }
   });
 
   group('writing and removing', () {
