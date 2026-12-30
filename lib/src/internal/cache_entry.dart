@@ -1,0 +1,64 @@
+import 'package:meta/meta.dart';
+
+/// Returns the current time. Tests pass their own.
+typedef Clock = DateTime Function();
+
+/// What the cache knows about one stored item.
+@immutable
+final class CacheEntry {
+  /// Creates an entry.
+  const CacheEntry({
+    required this.key,
+    required this.sizeBytes,
+    required this.createdAt,
+    required this.lastAccessedAt,
+    this.expiresAt,
+  })  : assert(key != ''),
+        assert(sizeBytes >= 0);
+
+  /// Creates an entry stored at [now] that expires after [ttl].
+  factory CacheEntry.stored({
+    required String key,
+    required int sizeBytes,
+    required DateTime now,
+    Duration? ttl,
+  }) {
+    return CacheEntry(
+      key: key,
+      sizeBytes: sizeBytes,
+      createdAt: now,
+      lastAccessedAt: now,
+      expiresAt: ttl == null ? null : now.add(ttl),
+    );
+  }
+
+  /// The cache key.
+  final String key;
+
+  /// Size of the content.
+  final int sizeBytes;
+
+  /// When the content was stored.
+  final DateTime createdAt;
+
+  /// When the content was last read.
+  final DateTime lastAccessedAt;
+
+  /// When the content stops being fresh, or null for never.
+  final DateTime? expiresAt;
+
+  /// Whether the entry is stale at [now].
+  bool isExpiredAt(DateTime now) {
+    final expiresAt = this.expiresAt;
+    return expiresAt != null && !now.isBefore(expiresAt);
+  }
+
+  /// A copy that was last read at [now]. Expiry does not move.
+  CacheEntry accessedAt(DateTime now) => CacheEntry(
+        key: key,
+        sizeBytes: sizeBytes,
+        createdAt: createdAt,
+        lastAccessedAt: now,
+        expiresAt: expiresAt,
+      );
+}

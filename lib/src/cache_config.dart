@@ -1,0 +1,71 @@
+import 'package:meta/meta.dart';
+
+/// Limits and timing rules for a media cache.
+///
+/// Values are validated on construction, in release builds too.
+@immutable
+final class CacheConfig {
+  /// Creates a configuration.
+  ///
+  /// Throws an [ArgumentError] if a value is out of range.
+  CacheConfig({
+    this.maxMemoryBytes = 50 * 1024 * 1024,
+    this.maxDiskBytes = 500 * 1024 * 1024,
+    this.ttl = const Duration(days: 7),
+    this.maxConcurrentDownloads = 4,
+    this.responseTimeout = const Duration(seconds: 30),
+    this.idleTimeout = const Duration(seconds: 30),
+    this.maxRetries = 2,
+  }) {
+    if (maxMemoryBytes < 0) {
+      throw ArgumentError.value(
+          maxMemoryBytes, 'maxMemoryBytes', 'must not be negative');
+    }
+    if (maxDiskBytes <= 0) {
+      throw ArgumentError.value(
+          maxDiskBytes, 'maxDiskBytes', 'must be positive');
+    }
+    final ttl = this.ttl;
+    if (ttl != null && ttl <= Duration.zero) {
+      throw ArgumentError.value(ttl, 'ttl', 'must be positive, or null');
+    }
+    if (maxConcurrentDownloads < 1) {
+      throw ArgumentError.value(maxConcurrentDownloads,
+          'maxConcurrentDownloads', 'must be at least 1');
+    }
+    if (responseTimeout <= Duration.zero) {
+      throw ArgumentError.value(
+          responseTimeout, 'responseTimeout', 'must be positive');
+    }
+    if (idleTimeout <= Duration.zero) {
+      throw ArgumentError.value(idleTimeout, 'idleTimeout', 'must be positive');
+    }
+    if (maxRetries < 0) {
+      throw ArgumentError.value(
+          maxRetries, 'maxRetries', 'must not be negative');
+    }
+  }
+
+  /// Most encoded bytes kept in memory. Zero turns the memory cache off.
+  final int maxMemoryBytes;
+
+  /// Most bytes of cached media kept on disk.
+  final int maxDiskBytes;
+
+  /// How long an entry stays fresh after it is stored, or null for no expiry.
+  final Duration? ttl;
+
+  /// Most downloads that run at the same time.
+  final int maxConcurrentDownloads;
+
+  /// Longest wait for a server to send its response headers.
+  final Duration responseTimeout;
+
+  /// Longest gap between two chunks of a response body.
+  ///
+  /// There is no limit on the total download time.
+  final Duration idleTimeout;
+
+  /// Extra attempts after a failure that is worth retrying.
+  final int maxRetries;
+}

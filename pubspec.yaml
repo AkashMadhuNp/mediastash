@@ -1,0 +1,23 @@
+name: mediastash
+description: >-
+  A media cache engine for Dart and Flutter with byte-size limits, expiry and
+  shared downloads. Under development and not yet usable.
+version: 0.1.0-dev.1
+# Remove only when the package is ready for its first release.
+publish_to: none
+
+topics:
+  - cache
+  - caching
+  - media
+  - download
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  meta: ^1.15.0
+
+dev_dependencies:
+  lints: ">=5.0.0 <7.0.0"
+  test: ^1.25.0
