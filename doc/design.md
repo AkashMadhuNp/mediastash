@@ -47,15 +47,117 @@ back.
 
 Rule 5 means data files need a unique name per write, not only per key.
 
+## Disk cache
+
+Implemented in `lib/src/disk`. It does no networking and is not exported yet.
+
+### Layout
+
+```
+<directory>/mediastash-v1/
+  .lock                          held while the cache is open
+  entries/<hash>.meta            hash = SHA-256 of the key
+  data/<hash>-<random16>.data    a new name on every write
+  tmp/<hash>-<random16>.tmp
+```
+
+Metadata is JSON: format version, data file name, size, creation time and
+expiry (UTC microseconds). The key is not stored, because keys are often URLs
+that carry tokens. Metadata over 4 KiB is invalid, and the data file name must
+carry the same hash as the metadata file.
+
+### Write order
+
+1. Stream into `tmp/`, flush, close. No lock is held, so reads continue.
+2. Under the key's lock, check the ticket, then rename into `data/`.
+3. Write the metadata into `tmp/`.
+4. Rename it over `entries/<hash>.meta`. This is the commit.
+5. Delete the older data file.
+
+The older metadata is never deleted before the new one replaces it. A crash
+before step 4 leaves the older entry; after it, the new one.
+
+On Windows, renaming over an existing file works, but fails while the target is
+open. The rename is retried twice, 10 and 50 ms apart; after that the write
+throws and the older entry stays.
+
+### Results of a write
+
+| Outcome | Older entry |
+|---|---|
+| `stored` | Replaced |
+| `discarded`: the key was removed while writing | Removed by that removal |
+| `empty`: no content | Removed |
+| `incomplete`: length differs from the expected one | Kept |
+| `tooLarge`: more than `maxBytes` | Kept |
+| `full`: does not fit beside what is already there | Kept |
+
+An error from the content stream is passed on unchanged, and a file error
+becomes `CacheStorageException`. Both keep the older entry.
+
+### Capacity
+
+Stored entries and writes in progress together never exceed `maxBytes`. The
+check runs before each chunk is written. There is no eviction yet, so a full
+cache answers `full` until something is removed. Replacing an entry needs room
+for both versions.
+
+Not counted: metadata (under 4 KiB an entry) and temporary files that could not
+be deleted. A data file that cannot be deleted stays counted until the next
+open.
+
+### Recovery
+
+Runs on every `open`. All three folders are listed before anything is deleted.
+
+| Found | Action |
+|---|---|
+| Temporary file with our naming pattern | Delete |
+| Data file that no metadata refers to | Delete |
+| Metadata pointing to a missing or wrong-sized file | Delete both |
+| Metadata that reads but is invalid | Delete it, and its data |
+| Metadata that cannot be read, or is a link or folder | Keep it and all data of its hash |
+| Valid entry, even if expired | Keep; expiry applies on lookup |
+| Unknown name, folder or link | Leave alone |
+
+Data kept for unreadable metadata is not served but does count against
+`maxBytes`. It becomes usable if a later open can read the metadata. Removing or
+rewriting the key releases it.
+
+Only regular files with the cache's own names are deleted, one at a time. There
+is no recursive delete. `open` fails if the owned folder or one of its
+subfolders is a link or junction.
+
+### Lifecycle
+
+- `remove` and `clear` void tickets immediately and then wait their turn.
+- `close` interrupts writes still waiting for content, which fail with
+  `CacheClosedException` and leave no temporary file. A write that has all its
+  content finishes its commit. `close` waits for both, then releases the lock.
+- `close` does not wait for the content stream to finish cancelling, so a
+  stalled source cannot hang it. A file system call that never returns, as on a
+  dead network drive, still would.
+- Two writes to one key both run; the one that finishes last wins.
+
+### What is not guaranteed
+
+- **Power loss.** Files are flushed, but Dart cannot flush a folder. A recent
+  entry may vanish, or a removed one may return. Damage shows up as a miss.
+- **Integrity.** Only the size is checked. A change that keeps the size is not
+  detected.
+- **Several instances.** A second `open` of the same folder is refused within an
+  isolate, and by a file lock between processes. Use from several isolates is
+  not supported and not tested.
+- **Changes from outside while open.** Folders are checked for links at `open`
+  only.
+- **Returned files.** A file from `lookup` can be replaced or removed by a later
+  call. Leases (Phase 7) address this.
+- **Platforms.** Tested on Windows only.
+
 ## Open points
 
-- What `acquireFile` returns for rule 3, where nothing was stored. Proposed: a
-  lease on the temporary file, deleted on release. Decide in Phase 7.
-- How leases left over from a crash are cleaned up. Proposed: delete files with
-  no metadata on `open`. Decide in Phase 4.
-
-## Disk layout (proposed, Phase 4)
-
-A metadata file per key, named by the SHA-256 of the key, pointing to a data
-file with a unique name. Both are written to temporary files and renamed. The
-metadata rename is the commit.
+- What `acquireFile` returns for removal rule 3, where nothing was stored. The
+  disk cache currently deletes the temporary file. Decide in Phase 7.
+- A write answering `tooLarge` or `full` keeps the older disk entry, while the
+  memory cache drops its older copy of a rejected item. The facade must not let
+  the two disagree. Decide in Phase 5.

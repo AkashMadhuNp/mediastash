@@ -2,8 +2,8 @@
 
 ## Status (30 Dec 2026)
 
-Phase 3 is complete. Phase 4 has not started. The memory cache is internal, so
-the public API cannot cache anything yet.
+Phase 4 is complete. Phase 5 has not started. The memory and disk caches are
+internal, so the public API cannot cache anything yet.
 
 ## Completed phases
 
@@ -15,6 +15,9 @@ the public API cannot cache anything yet.
 - Phase 3: internal `MemoryCache` (LRU by bytes, expiry, per-entry limit,
   copies on write and read-only views on read), and a fix for `CacheEntry`
   throwing on a very large TTL.
+- Phase 4: internal `DiskCache` (streaming writes, metadata commit by rename,
+  startup recovery, capacity limit, single-instance lock) and `KeyLock`. Adds
+  `crypto` and `path`. Details and limits are in [doc/design.md](doc/design.md).
 
 ## Architecture decisions
 
@@ -31,22 +34,33 @@ the public API cannot cache anything yet.
 - Empty content is not held in memory.
 - A TTL ending after the last date `DateTime` can hold means no expiry.
 - LRU order comes from map insertion order, so there is no separate policy file.
+- Cache keys are never written to disk.
+- Disk integrity is checked by size only.
+- `maxDiskBytes` covers stored entries and writes in progress.
+- Metadata that cannot be read is kept, with its data.
 
 ## Test results (30 Dec 2026, Windows)
 
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 43 passed | 43 passed |
+| `dart test` | 113 passed, none skipped | 113 passed |
 | `dart format` | applied | no changes needed |
 
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
 - `http` 1.7.0, `crypto` 3.0.0, `path` 1.9.1 and `fake_async` 1.3.3 resolve on
-  3.5.0 (resolution only).
+  3.5.0.
+- On 3.5.0, the 113 tests also pass with `crypto` 3.0.0 and `path` 1.9.0.
+- Ten safeguards were each broken on purpose in a copy of the source; a test
+  failed every time.
 
 ## Known limitations
 
-- No disk caching or downloading yet.
+- No downloading or public API yet.
+- No disk eviction: a full disk cache refuses new content.
+- Disk access times are not recorded yet.
+- No power-loss guarantee, size-only integrity checks, and no support for use
+  from several isolates.
 - The memory budget counts content bytes only, not keys or bookkeeping.
 - Stale entries occupy memory until read, evicted or removed by
   `removeExpired()`.
@@ -55,11 +69,10 @@ the public API cannot cache anything yet.
   `pub_semver` 2.0.0 (a transitive dev dependency) uses `FallThroughError`.
   Raising `test` to 1.26.0 did not help. Users of the package are not affected.
 - Not tested on Linux or macOS.
-- Two open design points are listed in [doc/design.md](doc/design.md).
+- Open design points are listed in [doc/design.md](doc/design.md).
 
 ## Remaining tasks
 
-- Phase 4: disk cache, atomic writes, recovery.
 - Phase 5: fetcher, single-flight, public facade.
 - Phase 6: concurrency, timeout, retry, `CancelToken`.
 - Phase 7: disk eviction, expiry, leases.

@@ -45,7 +45,8 @@ final class CacheEntry {
     return now.add(ttl);
   }
 
-  /// The cache key.
+  /// The cache key, or an identifier derived from it where the key itself must
+  /// not be kept.
   final String key;
 
   /// Size of the content.
