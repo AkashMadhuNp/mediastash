@@ -6,24 +6,14 @@ import 'package:meta/meta.dart';
 
 import '../cache_config.dart';
 import '../cache_exception.dart';
+import '../cache_source.dart';
 import '../cache_stats.dart';
+import '../cancel_token.dart';
 import '../disk/disk_cache.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
 import '../memory/memory_cache.dart';
-
-/// Where content came from.
-enum CacheSource {
-  /// Held in memory.
-  memory,
-
-  /// Read from disk.
-  disk,
-
-  /// Produced by the loader of [TieredCache.getOrLoad].
-  loaded,
-}
 
 /// The answer to [TieredCache.getOrLoad].
 ///
@@ -129,11 +119,24 @@ final class TieredCache {
   ///
   /// [load] must not call this method for the same key, which would wait for
   /// itself.
+  ///
+  /// Cancelling [cancel] fails this caller with [CacheCancelledException] and
+  /// leaves the others alone. When the last caller of a load cancels before it
+  /// has returned, it stores nothing and later callers do not join it.
+  ///
+  /// [abandoned] is for this caller's own [load]: it is cancelled when nobody
+  /// is waiting for that load any more, or the cache closes, so that the work
+  /// can be stopped. It is ignored if this caller joins a running load.
   Future<CacheResult> getOrLoad(
     String key,
-    Future<Uint8List> Function() load,
-  ) async {
+    Future<Uint8List> Function() load, {
+    CancelToken? cancel,
+    CancelToken? abandoned,
+  }) async {
     _check(key);
+    if (cancel != null && cancel.isCancelled) {
+      throw const CacheCancelledException();
+    }
     if (!_lock.isBusy(key)) {
       final held = _memory.get(key);
       if (held != null) {
@@ -143,20 +146,55 @@ final class TieredCache {
     }
     var flight = _inFlight[key];
     if (flight == null) {
-      flight = _Load();
+      flight = _Load(abandoned);
       _inFlight[key] = flight;
       _waiting.add(flight);
       unawaited(_run(key, flight, load));
     }
     try {
-      final answer = await flight.answer.future;
+      final answer = await _wait(key, flight, cancel);
       final result = answer();
       _count(result.source);
       return result;
+    } on CacheCancelledException {
+      rethrow;
     } catch (_) {
       _misses++;
       rethrow;
     }
+  }
+
+  /// The answer of [flight], or a cancellation for this caller alone.
+  Future<CacheResult Function()> _wait(
+    String key,
+    _Load flight,
+    CancelToken? cancel,
+  ) async {
+    flight.callers++;
+    if (cancel == null) return flight.answer.future;
+    final mine = Completer<CacheResult Function()>();
+    unawaited(flight.answer.future.then((answer) {
+      if (!mine.isCompleted) mine.complete(answer);
+    }));
+    final unlisten = cancel.listen(() {
+      if (mine.isCompleted) return;
+      mine.complete(() => throw const CacheCancelledException());
+      if (--flight.callers == 0) _abandon(key, flight);
+    });
+    try {
+      return await mine.future;
+    } finally {
+      unlisten();
+    }
+  }
+
+  /// Gives up a load that nobody waits for. One that has its content still
+  /// stores it.
+  void _abandon(String key, _Load flight) {
+    if (flight.loaded || flight.answer.isCompleted) return;
+    flight.abandoned = true;
+    if (identical(_inFlight[key], flight)) _inFlight.remove(key);
+    flight.stop?.cancel();
   }
 
   /// Stores a copy of [bytes] under [key].
@@ -199,8 +237,19 @@ final class TieredCache {
     });
   }
 
-  /// Fails every caller waiting on a load, lets earlier [get], [put], [remove]
-  /// and [clear] calls finish and releases the directory.
+  /// Removes stale entries from both layers. Returns how many disk had.
+  ///
+  /// It does not stop running loads.
+  Future<int> removeExpired() async {
+    _checkOpen();
+    return _lock.exclusive(() {
+      _memory.removeExpired();
+      return _disk.removeExpired();
+    });
+  }
+
+  /// Fails every caller waiting on a load, lets earlier [get], [put], [remove],
+  /// [clear] and [removeExpired] calls finish and releases the directory.
   ///
   /// A caller waiting on [getOrLoad] fails even if the content is on disk. A
   /// running loader cannot be interrupted. What it returns is ignored.
@@ -223,6 +272,8 @@ final class TieredCache {
     _inFlight.clear();
     for (final flight in _waiting.toList()) {
       flight.fail(const CacheClosedException(), StackTrace.current);
+      // After the failure, so that callers see the closing, not its effects.
+      flight.stop?.cancel();
     }
     _waiting.clear();
     return _lock.exclusive(() async {
@@ -249,14 +300,17 @@ final class TieredCache {
       } on CacheStorageException catch (error) {
         storageError = error;
       }
-      if (_closed) return;
+      if (_closed || flight.abandoned) return;
 
       // Copied once, so that the loader's buffer is not shared with callers.
       final bytes = Uint8List.fromList(await load()).asUnmodifiableView();
+      flight.loaded = true;
       WriteOutcome? outcome;
       try {
         outcome = await _lock.withKey(key, () async {
-          if (_closed || !ticket.isValid) return WriteOutcome.discarded;
+          if (_closed || flight.abandoned || !ticket.isValid) {
+            return WriteOutcome.discarded;
+          }
           return _store(key, bytes);
         });
       } on CacheStorageException catch (error) {
@@ -264,7 +318,7 @@ final class TieredCache {
       }
       flight.succeed((
         bytes: bytes,
-        source: CacheSource.loaded,
+        source: CacheSource.network,
         outcome: outcome,
         storageError: storageError,
       ));
@@ -331,7 +385,7 @@ final class TieredCache {
         _memoryHits++;
       case CacheSource.disk:
         _diskHits++;
-      case CacheSource.loaded || null:
+      case CacheSource.network || null:
         _misses++;
     }
   }
@@ -350,6 +404,20 @@ final class TieredCache {
 
 /// One load shared by its callers.
 final class _Load {
+  _Load(this.stop);
+
+  /// Cancelled to stop the work of this load.
+  final CancelToken? stop;
+
+  /// Callers that have not cancelled.
+  int callers = 0;
+
+  /// Whether the content has arrived.
+  bool loaded = false;
+
+  /// Whether every caller cancelled before the content arrived.
+  bool abandoned = false;
+
   /// Completes with a function that returns the result or throws the error.
   ///
   /// The error is not put on the future itself: Dart does not pass a future's

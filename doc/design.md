@@ -1,7 +1,18 @@
 # Design rules
 
-These bind the later phases. The caches exist internally; there is no public
-API, networking or cancellation token yet.
+The rules below bind later phases too. `MediaCache` is the public entry point;
+the classes beneath it are internal.
+
+```
+MediaCache            public facade: keys, URLs, results
+  ├── Downloader      HTTP only; knows nothing about caching
+  └── TieredCache     shared loads, cancellation, consistency
+        ├── MemoryCache
+        └── DiskCache
+```
+
+`Downloader` and `TieredCache` do not know each other. `MediaCache` passes a
+download to `TieredCache.getOrLoad` as the loader.
 
 ## Cancellation
 
@@ -50,7 +61,7 @@ Rule 5 means data files need a unique name per write, not only per key.
 
 ## Disk cache
 
-Implemented in `lib/src/disk`. It does no networking and is not exported yet.
+Implemented in `lib/src/disk`. It does no networking and is internal.
 
 ### Layout
 
@@ -220,11 +231,67 @@ cache never calls back, so they cannot deadlock.
 - A loader that asks for its own key with `getOrLoad` waits for itself.
 - A loader that returns a future created in another error zone never completes
   if that future fails, as with any Dart future.
-- A loader that never finishes keeps its callers waiting until `close`, and its
-  key joined to it until `put`, `remove` or `clear`. Timeouts are Phase 6.
-- The number of loads for different keys is not limited. Limits are Phase 6.
+- A loader that never finishes keeps its callers waiting until they cancel or
+  the cache closes. The downloader's timeouts keep HTTP loads from doing that,
+  except for a server that keeps sending very slowly.
+- The number of loads is not limited here; the downloader limits requests.
+
+## Downloading
+
+`lib/src/network/downloader.dart`, internal. It fetches one URL into memory and
+returns only a complete, non-empty body with status 200 or 203.
+
+| Response or failure | Result | Retried |
+|---|---|---|
+| 200 or 203 | Content | |
+| 408, 500, 502, 503, 504 | `CacheHttpException` | Yes |
+| Any other status, including 204 and 206 | `CacheHttpException` | No |
+| Cannot connect, or the connection breaks | `CacheNetworkException` | Yes |
+| TLS failure | `CacheNetworkException` | No |
+| No headers within `responseTimeout` | `CacheTimeoutException` | Yes |
+| No data for `idleTimeout` | `CacheTimeoutException` | Yes |
+| Body shorter than announced | `CacheNetworkException` | Yes |
+| Over `maxDownloadBytes` | `CacheTooLargeException` | No |
+| Empty body | `CacheNetworkException` | No |
+| Compressed body | `CacheNetworkException` | No |
+| Bad redirect, or more than 5 | `CacheNetworkException` | No |
+
+- **Compression** is refused. `dart:io` takes a truncated gzip stream for a
+  complete one, and it would be cached as such. `identity` is requested.
+- **Redirects** (301, 302, 303, 307, 308) are followed here, not by `dart:io`,
+  so that all caller headers are dropped on a change of origin and HTTPS is
+  never left.
+- **Size** is checked against the announced length, and again as data arrives.
+- **Retries** wait 500 ms, doubling each time, and hold no slot while waiting.
+  `Retry-After` is not read, and 429 is not retried. A connection lost during
+  the TLS handshake counts as a TLS failure.
+- **Slots.** At most `maxConcurrentDownloads` requests run; the rest wait in
+  order. Cache hits use none. Waiting for a slot counts towards no timeout.
+- **Memory.** A body is buffered, not streamed to disk, because it is returned
+  to the caller as bytes even when disk cannot store it. Streaming to disk is
+  for Phase 7, with leases.
+
+A body with neither a length nor chunked framing ends when the connection does,
+so a cut there cannot be told from the end.
+
+## Public API
+
+- The key is the URL unless `key` is given. A key identifies content: callers
+  sharing one share a download, made with the first caller's URL and headers.
+- An empty response is an error. As a value it would remove an older entry.
+- `getOrFetch` returns content even if it cannot be cached; `isCached` says so.
+  A disk failure comes back in `storageError`. `prefetch` throws it, having
+  nothing else to show.
+- `removeExpired` removes stale entries from both layers without stopping
+  downloads.
+- `close` fails waiting callers, aborts their requests, closes connections and
+  lets earlier storage calls finish.
+- `acquireFile` is not offered yet. Without leases a returned file could be
+  deleted while in use.
 
 ## Open points
 
 - What `acquireFile` returns for removal rule 3, where nothing was stored. The
   disk cache currently deletes the temporary file. Decide in Phase 7.
+- Rule 5 of "Removal" and rule 7 of "Cancellation" concern leases, which do not
+  exist yet.

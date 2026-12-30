@@ -9,31 +9,12 @@ import '../cache_exception.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
+import '../write_outcome.dart';
 import 'disk_layout.dart';
 import 'disk_metadata.dart';
 import 'disk_recovery.dart';
 
-/// How a write ended.
-enum WriteOutcome {
-  /// The content is stored.
-  stored,
-
-  /// The write was overtaken, for example by a removal of its key or by a newer
-  /// write, so nothing was stored.
-  discarded,
-
-  /// There was no content. Any older entry was removed.
-  empty,
-
-  /// The length did not match the expected one. Any older entry is kept.
-  incomplete,
-
-  /// The content alone exceeds the capacity. Any older entry is kept.
-  tooLarge,
-
-  /// The content does not fit in the space left. Any older entry is kept.
-  full,
-}
+export '../write_outcome.dart';
 
 /// The points of a write at which tests can intervene.
 enum WriteStep {
@@ -246,6 +227,29 @@ final class DiskCache {
         }
       }
       if (failure != null) throw failure;
+    });
+  }
+
+  /// Removes every stale entry. Returns how many there were.
+  Future<int> removeExpired() async {
+    _checkOpen();
+    return _lock.exclusive(() async {
+      final now = _clock();
+      final stale = [
+        for (final MapEntry(:key, :value) in _index.entries)
+          if (value.expiresAt case final at? when !now.isBefore(at)) key,
+      ];
+      var removed = 0;
+      CacheStorageException? failure;
+      for (final hash in stale) {
+        try {
+          if (await _drop(hash)) removed++;
+        } on CacheStorageException catch (error) {
+          failure = error;
+        }
+      }
+      if (failure != null) throw failure;
+      return removed;
     });
   }
 

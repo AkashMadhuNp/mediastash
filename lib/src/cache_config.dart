@@ -13,6 +13,7 @@ final class CacheConfig {
     this.maxDiskBytes = 500 * 1024 * 1024,
     this.ttl = const Duration(days: 7),
     this.maxConcurrentDownloads = 4,
+    this.maxDownloadBytes = 32 * 1024 * 1024,
     this.responseTimeout = const Duration(seconds: 30),
     this.idleTimeout = const Duration(seconds: 30),
     this.maxRetries = 2,
@@ -32,6 +33,10 @@ final class CacheConfig {
     if (maxConcurrentDownloads < 1) {
       throw ArgumentError.value(maxConcurrentDownloads,
           'maxConcurrentDownloads', 'must be at least 1');
+    }
+    if (maxDownloadBytes <= 0) {
+      throw ArgumentError.value(
+          maxDownloadBytes, 'maxDownloadBytes', 'must be positive');
     }
     if (responseTimeout <= Duration.zero) {
       throw ArgumentError.value(
@@ -62,7 +67,15 @@ final class CacheConfig {
   /// Most downloads that run at the same time.
   final int maxConcurrentDownloads;
 
-  /// Longest wait for a server to send its response headers.
+  /// The largest response that is downloaded.
+  ///
+  /// A download is held in memory until it is stored. [maxConcurrentDownloads]
+  /// limits only those still being received: finished ones waiting for a slow
+  /// disk come on top, as do short-lived copies.
+  final int maxDownloadBytes;
+
+  /// Longest wait for a server to send its response headers, connecting
+  /// included. It applies to each redirect on its own.
   final Duration responseTimeout;
 
   /// Longest gap between two chunks of a response body.

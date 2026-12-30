@@ -1,0 +1,172 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:meta/meta.dart';
+
+import 'cache_config.dart';
+import 'cache_exception.dart';
+import 'cache_source.dart';
+import 'cache_stats.dart';
+import 'cancel_token.dart';
+import 'network/downloader.dart';
+import 'tiered/tiered_cache.dart';
+import 'write_outcome.dart';
+
+/// Content returned by [MediaCache.getOrFetch].
+@immutable
+final class CachedMedia {
+  const CachedMedia._(
+      this.bytes, this.source, this.isCached, this.storageError);
+
+  /// The content. It cannot be modified.
+  final Uint8List bytes;
+
+  /// Where the content came from.
+  final CacheSource source;
+
+  /// Whether the cache held this content when the call ended.
+  ///
+  /// False for a download that was not stored: it did not fit, storing failed,
+  /// or the key was changed or removed while it ran.
+  final bool isCached;
+
+  /// A disk failure that did not stop the content from being returned.
+  final CacheStorageException? storageError;
+}
+
+/// A cache for media fetched over HTTP, kept in memory and on disk.
+///
+/// A key identifies content. It is the URL unless one is given, so pass `key`
+/// for URLs that change while their content does not, such as signed ones.
+///
+/// One instance may use a directory at a time. It works within one isolate.
+final class MediaCache {
+  MediaCache._(this._cache, this._downloader);
+
+  final TieredCache _cache;
+  final Downloader _downloader;
+
+  /// Opens a cache inside [directory], which is created if needed.
+  ///
+  /// Throws [CacheStorageException] if it cannot be used or is already open.
+  static Future<MediaCache> open({
+    required Directory directory,
+    CacheConfig? config,
+  }) =>
+      openForTest(directory: directory, config: config);
+
+  /// Counts and sizes at this moment.
+  CacheStats get stats => _cache.stats;
+
+  /// The cached content for [key], or null. It never downloads and does not
+  /// wait for a running download.
+  ///
+  /// The bytes cannot be modified.
+  Future<Uint8List?> getBytes(String key) => _cache.get(key);
+
+  /// The content for [url] from the cache, downloading it if needed.
+  ///
+  /// Callers asking for one [key] at the same time share one download, made
+  /// with the URL and [headers] of the first of them. Content that differs by
+  /// user needs a key that differs by user.
+  ///
+  /// [headers] are not sent to another origin after a redirect.
+  ///
+  /// [put], [remove] and [clear] stop a running download from being stored.
+  /// Callers already waiting still receive it.
+  ///
+  /// Throws an [ArgumentError] for an unusable URL, key or header, and a
+  /// [CacheException] if there is no content to return: [CacheHttpException],
+  /// [CacheNetworkException], [CacheTimeoutException],
+  /// [CacheTooLargeException], [CacheCancelledException] or
+  /// [CacheClosedException]. A failed download stores and removes nothing.
+  Future<CachedMedia> getOrFetch(
+    Uri url, {
+    String? key,
+    Map<String, String> headers = const {},
+    CancelToken? cancel,
+  }) async {
+    Downloader.checkUrl(url);
+    final sent = Map<String, String>.of(headers);
+    final abort = CancelToken();
+    final result = await _cache.getOrLoad(
+      key ?? url.toString(),
+      () => _downloader.fetch(url, headers: sent, abort: abort),
+      cancel: cancel,
+      abandoned: abort,
+    );
+    return CachedMedia._(
+      result.bytes,
+      result.source,
+      result.source != CacheSource.network ||
+          result.outcome == WriteOutcome.stored,
+      result.storageError,
+    );
+  }
+
+  /// Downloads [url] so that a later call finds it cached. Returns whether the
+  /// cache held it when the call ended.
+  ///
+  /// It behaves as [getOrFetch] does, and shares downloads with it. A disk
+  /// failure that left the content uncached is thrown as
+  /// [CacheStorageException].
+  Future<bool> prefetch(
+    Uri url, {
+    String? key,
+    Map<String, String> headers = const {},
+    CancelToken? cancel,
+  }) async {
+    final media =
+        await getOrFetch(url, key: key, headers: headers, cancel: cancel);
+    final error = media.storageError;
+    if (!media.isCached && error != null) throw error;
+    return media.isCached;
+  }
+
+  /// Stores a copy of [bytes] under [key].
+  ///
+  /// Anything but [WriteOutcome.stored] means the new content is not cached.
+  /// [WriteOutcome.empty] removes the older content; otherwise it stays.
+  ///
+  /// Throws [CacheStorageException] if disk could not store it, keeping the
+  /// older content.
+  Future<WriteOutcome> put(String key, Uint8List bytes) =>
+      _cache.put(key, bytes);
+
+  /// Removes [key]. Returns whether it was on disk.
+  ///
+  /// A download started earlier cannot bring it back.
+  Future<bool> remove(String key) => _cache.remove(key);
+
+  /// Removes everything. Downloads started earlier are not stored.
+  Future<void> clear() => _cache.clear();
+
+  /// Removes stale entries, which otherwise take up space until they are next
+  /// looked up. Returns how many were removed from disk.
+  Future<int> removeExpired() => _cache.removeExpired();
+
+  /// Fails every waiting download with [CacheClosedException], aborts its
+  /// request, lets earlier storage calls finish and releases the directory.
+  ///
+  /// Calling it again is allowed.
+  Future<void> close() {
+    // In this order: callers are told the cache closed before requests fail.
+    final closed = _cache.close();
+    _downloader.close();
+    return closed;
+  }
+}
+
+/// [MediaCache.open] with the retry wait and the clock replaced. It is not
+/// exported.
+Future<MediaCache> openForTest({
+  required Directory directory,
+  CacheConfig? config,
+  Duration retryDelay = const Duration(milliseconds: 500),
+  DateTime Function() clock = DateTime.now,
+}) async {
+  final settings = config ?? CacheConfig();
+  final cache =
+      await TieredCache.open(directory, config: settings, clock: clock);
+  return MediaCache._(cache, Downloader(settings, retryDelay: retryDelay));
+}

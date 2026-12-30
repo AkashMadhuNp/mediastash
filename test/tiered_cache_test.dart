@@ -157,7 +157,7 @@ void main() {
       final cache = await open();
       final buffer = bytes(5);
       final first = await cache.getOrLoad('a', () async => buffer);
-      expect(first.source, CacheSource.loaded);
+      expect(first.source, CacheSource.network);
       expect(first.outcome, WriteOutcome.stored);
       expect(first.storageError, isNull);
       buffer[0] = 9;
@@ -208,7 +208,7 @@ void main() {
       await Future.wait(errors).soon;
       expect(cache.stats.misses, 2);
       final retried = await cache.getOrLoad('a', () async => bytes(1));
-      expect(retried.source, CacheSource.loaded);
+      expect(retried.source, CacheSource.network);
     });
 
     test('a caller in another error zone receives the shared error too',
@@ -243,7 +243,7 @@ void main() {
       await cache.put('a', bytes(1));
       now = now.add(const Duration(hours: 1));
       final result = await cache.getOrLoad('a', () async => bytes(1, 2));
-      expect(result.source, CacheSource.loaded);
+      expect(result.source, CacheSource.network);
       expect(await cache.get('a'), bytes(1, 2));
     });
   });
@@ -382,6 +382,83 @@ void main() {
         expect(await cache.get('a'), isNull);
       });
     }
+  });
+
+  group('cancelling', () {
+    test('after the content arrived still stores it', () async {
+      final cache = await open();
+      final gate = pause(cache, WriteStep.dataWritten);
+      final token = CancelToken();
+      final abandoned = CancelToken();
+      final expectation = expectLater(
+          cache
+              .getOrLoad('a', () async => bytes(2),
+                  cancel: token, abandoned: abandoned)
+              .soon,
+          throwsA(isA<CacheCancelledException>()));
+      await gate.reached.soon;
+      token.cancel();
+      await expectation;
+      expect(abandoned.isCancelled, isFalse);
+      gate.release.complete();
+      expect(await cache.get('a').soon, bytes(2));
+    });
+
+    test('before the content arrived stores nothing', () async {
+      final cache = await open();
+      final loader = gated();
+      final token = CancelToken();
+      final abandoned = CancelToken();
+      final expectation = expectLater(
+          cache
+              .getOrLoad('a', loader.load, cancel: token, abandoned: abandoned)
+              .soon,
+          throwsA(isA<CacheCancelledException>()));
+      await loader.started.soon;
+      token.cancel();
+      await expectation;
+      expect(abandoned.isCancelled, isTrue);
+      // A loader that ignores the signal and returns anyway.
+      loader.value.complete(bytes(2));
+      await pumpEventQueue();
+      expect(await cache.get('a'), isNull);
+    });
+  });
+
+  group('abandoning', () {
+    test('during the lookup never calls the loader', () async {
+      final cache = await open();
+      final gate = pause(cache, WriteStep.dataWritten);
+      // A write that fails, so that the lookup behind it misses.
+      final writing = expectLater(
+          cache.put('a', bytes(2)).soon, throwsA(isA<CacheStorageException>()));
+      await gate.reached.soon;
+      final loader = gated();
+      final token = CancelToken();
+      final expectation = expectLater(
+          cache.getOrLoad('a', loader.load, cancel: token).soon,
+          throwsA(isA<CacheCancelledException>()));
+      token.cancel();
+      await expectation;
+      gate.release.completeError(const FileSystemException('disk'));
+      await writing;
+      await cache.clear().soon;
+      await pumpEventQueue();
+      expect(loader.calls(), 0);
+    });
+
+    test('happens to every waiting load on close', () async {
+      final cache = await open();
+      final loader = gated();
+      final abandoned = CancelToken();
+      final expectation = expectLater(
+          cache.getOrLoad('a', loader.load, abandoned: abandoned).soon,
+          throwsA(isA<CacheClosedException>()));
+      await loader.started.soon;
+      await cache.close().soon;
+      await expectation;
+      expect(abandoned.isCancelled, isTrue);
+    });
   });
 
   group('writing and removing', () {
@@ -681,7 +758,7 @@ void main() {
         () async {
       final (cache, _) = await locked();
       final result = await cache.getOrLoad('a', () async => bytes(5, 2)).soon;
-      expect(result.source, CacheSource.loaded);
+      expect(result.source, CacheSource.network);
       expect(result.bytes, bytes(5, 2));
       expect(result.storageError, isNotNull);
     });

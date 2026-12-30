@@ -20,8 +20,8 @@ final class CacheStats {
   /// Lookups answered from disk.
   final int diskHits;
 
-  /// Lookups that needed a download, including those that joined one already
-  /// running.
+  /// Lookups that nothing cached could answer, including those that joined a
+  /// download already running.
   final int misses;
 
   /// Entries removed to stay under a size limit.

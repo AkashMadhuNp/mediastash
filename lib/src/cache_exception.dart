@@ -79,6 +79,19 @@ final class CacheTimeoutException extends CacheException {
   String get _name => 'CacheTimeoutException';
 }
 
+/// A response was larger than the configured limit.
+final class CacheTooLargeException extends CacheException {
+  /// Creates an exception for a limit of [limit] bytes.
+  const CacheTooLargeException({required this.limit, super.uri})
+      : super('The response is larger than the limit');
+
+  /// The limit that was exceeded, in bytes.
+  final int limit;
+
+  @override
+  String get _name => 'CacheTooLargeException';
+}
+
 /// The cache could not read or write its files.
 final class CacheStorageException extends CacheException {
   /// Creates a storage exception.

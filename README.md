@@ -1,54 +1,129 @@
 # mediastash
 
-A media cache engine for Dart and Flutter.
+A media cache for Dart and Flutter: fetch over HTTP once, then answer from
+memory or disk.
 
-> **Under development. It does not cache anything yet** and is not published.
+> **Under development** and not published. The API may still change. Tested on
+> Windows only.
 
-## Goals
-
-- Memory and disk caching with limits in bytes, LRU eviction and expiry.
-- One download for many callers asking for the same thing.
-- Limited concurrency, timeouts, retries and cancellation.
-- Removal that an older, slower download cannot undo.
-
-It will not include widgets, HLS streaming, resumed downloads, HTTP
-`Cache-Control` handling or web support in 1.0.
-
-## Available now
+## Use
 
 ```dart
+import 'dart:io';
+
 import 'package:mediastash/mediastash.dart';
 
-final config = CacheConfig(
-  maxDiskBytes: 200 * 1024 * 1024,
-  ttl: const Duration(days: 3),
-);
+Future<void> main() async {
+  final cache = await MediaCache.open(
+    directory: Directory('cache'),
+    config: CacheConfig(
+      maxDiskBytes: 200 * 1024 * 1024,
+      ttl: const Duration(days: 3),
+    ),
+  );
+
+  try {
+    final media = await cache.getOrFetch(
+      Uri.parse('https://example.com/picture.jpg'),
+    );
+    print('${media.bytes.length} bytes from ${media.source.name}');
+  } on CacheHttpException catch (error) {
+    print('The server answered ${error.statusCode}');
+  } on CacheException catch (error) {
+    print(error);
+  } finally {
+    await cache.close();
+  }
+}
 ```
 
-`CacheStats` and the `CacheException` types are also defined.
+The directory must be one the app may write to. The cache keeps its files in a
+`mediastash-v1` subfolder and touches nothing else. One instance may use a
+directory at a time, within one isolate.
 
-## Planned use
+## API
 
-**This API does not exist yet** and may change.
+| Member | Does |
+|---|---|
+| `MediaCache.open` | Opens a cache in a directory and repairs it after a crash |
+| `getOrFetch(url)` | Returns cached content, downloading it if needed |
+| `prefetch(url)` | The same, returning only whether it is now cached |
+| `getBytes(key)` | Returns cached content or null; never downloads |
+| `put(key, bytes)` | Stores content of your own |
+| `remove(key)`, `clear()` | Removes content; an older download cannot restore it |
+| `removeExpired()` | Frees the space of stale entries |
+| `stats` | Hits, misses and sizes |
+| `close()` | Stops downloads and releases the directory |
+
+### Keys
+
+The key is the URL unless you pass one. Pass `key` when the URL changes but the
+content does not, and when content differs by user:
 
 ```dart
-final cache = await MediaCache.open(directory: directory, config: config);
-
-final lease = await cache.acquireFile(url);
-try {
-  await use(lease.file);
-} finally {
-  await lease.release();
-}
-
-await cache.close();
+await cache.getOrFetch(signedUrl, key: 'user42/avatar');
 ```
 
-Release a lease in `finally`. A leased file is never evicted, so a lease that
-is not released keeps its space for as long as the cache is open.
+Callers asking for one key at the same time share one download, made with the
+first caller's URL and headers.
 
-The rules for cancellation and removal are in
-[doc/design.md](doc/design.md).
+### Cancelling
+
+```dart
+final token = CancelToken();
+final request = cache.getOrFetch(url, cancel: token);
+token.cancel(); // request completes with CacheCancelledException
+```
+
+Cancelling affects only your call. The download is aborted when nobody else
+wants it.
+
+### When content is not cached
+
+`getOrFetch` still returns it. `isCached` is false if it did not fit, the disk
+failed (see `storageError`), or the key was changed while it downloaded.
+
+**Nothing is evicted yet.** A full disk cache stores nothing new until you call
+`remove`, `clear` or `removeExpired`.
+
+## Errors
+
+All errors but a bad argument are subtypes of `CacheException`. Keep a fallback
+case; more may be added.
+
+| Type | Meaning |
+|---|---|
+| `CacheHttpException` | The server answered with a status other than 200 or 203 |
+| `CacheNetworkException` | No usable response: connection, TLS, redirect, empty or compressed body |
+| `CacheTimeoutException` | The server did not answer, or stopped sending |
+| `CacheTooLargeException` | Larger than `maxDownloadBytes` |
+| `CacheStorageException` | The cache files could not be read or written |
+| `CacheCancelledException` | You cancelled |
+| `CacheClosedException` | The cache is closed |
+| `ArgumentError` | An unusable URL, key, header or setting |
+
+A failed download stores and removes nothing. Error text leaves out query
+strings and user info.
+
+## Downloading
+
+- Only `http` and `https`. Up to 5 redirects; your headers are not sent to
+  another origin, and HTTPS is never downgraded.
+- Compressed responses are refused; `identity` is requested.
+- A download is held in memory, up to `maxDownloadBytes` (32 MiB) each, with 4
+  requests at a time. Lower these on small devices.
+- `responseTimeout` covers connecting and the headers; `idleTimeout` covers each
+  gap in the body. There is no total time limit.
+- Connection errors, timeouts and statuses 408, 500, 502, 503 and 504 are
+  retried twice by default.
+- `Cache-Control` and `ETag` are ignored; expiry comes from `ttl`.
+
+## Not yet
+
+LRU eviction on disk, file access to cached content, resumed downloads, HLS,
+widgets and web support.
+
+The rules behind the behaviour are in [doc/design.md](doc/design.md).
 
 ## Licence
 
