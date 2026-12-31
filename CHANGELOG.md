@@ -14,3 +14,9 @@ Unreleased.
 - Download tasks: `download` returns a `DownloadTask` with state, progress and
   cancellation.
 - `CacheConfig`, `CacheStats` and the `CacheException` types.
+- Fixed: `close` while a request was still connecting could raise an unhandled
+  `SocketException` or `HandshakeException`, if the request had been started in
+  another error zone.
+- Changed by that fix: errors `dart:io` cannot give to any request, and
+  zone-scoped socket or proxy overrides, now belong to the zone that opened the
+  cache, not the one that started the download.

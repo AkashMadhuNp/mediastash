@@ -2,8 +2,8 @@
 
 ## Status (31 Dec 2026)
 
-Phases 1 to 7b are committed and pushed. Phase 8A (download progress and
-cancellation) is committed locally and not pushed.
+Phases 1 to 8A are committed and pushed. Phase 8A.1 (the shutdown fix below)
+followed them.
 
 ## Completed phases
 
@@ -99,6 +99,17 @@ cancellation) is committed locally and not pushed.
   which a test cannot force.
   Independent reviews found ways to delete a leased file, to pass the budget and
   to miscount it; those reproduced are fixed.
+- Phase 8A.1: fixed an unhandled `SocketException` or `HandshakeException`
+  when `close` ran while a request was still connecting and the request had been
+  started in another error zone. `dart:io` adds an error handler to a pending
+  connection from whichever zone closes the client, so the downloader now
+  connects, sends and closes in one zone of its own. Older than Phase 8A.
+  Two consequences, both because the zone is that of whoever opened the cache
+  rather than whoever started the download. `IOOverrides` for connections and
+  the `HttpOverrides` proxy lookup are taken from it. And an error that belongs
+  to no request, such as an unexpected response on an idle connection, goes to
+  it: a guard around the download no longer catches that, and in a command-line
+  program with no guard around `open` it ends the process.
 - Flushed writes and renames can stall for many seconds on the test machine.
   The tests' hang guard is 30 seconds (`hangLimit`), with a 60 second limit per
   test. It was 5 and 30. Two tests also assumed that file work finishes within a
@@ -134,10 +145,9 @@ cancellation) is committed locally and not pushed.
 - Compressed responses are refused, `Cache-Control` is ignored, and there is no
   total download time limit.
 - Connection timeout is covered by `responseTimeout` and not tested on its own.
-- Follow-up: `close` while a request is still connecting can raise an unhandled
-  `SocketException` in the zone that started the download. Callers still get
-  `CacheClosedException`. Older than Phase 8A; seen by a randomized review probe
-  on Dart 3.5.0 only, with no targeted reproduction yet.
+- `dart:io` cannot abandon a TLS handshake. If the server never finishes one,
+  the socket stays open after a timeout or `close` until the server drops it,
+  and can keep a command-line program from exiting.
 - Real HTTPS servers, proxies and mobile platforms are not tested.
 - A file that cannot be deleted is found only by trying, so a write can evict
   entries and still answer `full`.

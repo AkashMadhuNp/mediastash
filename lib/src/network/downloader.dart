@@ -31,6 +31,21 @@ final class Downloader {
   final Duration retryDelay;
 
   final HttpClient _client;
+
+  /// Where the client connects, sends and closes.
+  ///
+  /// Closing the client adds an error handler to each pending connection, and
+  /// a future's error does not cross into another error zone: it is reported as
+  /// unhandled instead. So both ends must be in one zone, whichever zones
+  /// [fetch] and [close] are called from. Errors nothing handles go on to the
+  /// zone this downloader was created in.
+  final Zone _zone = Zone.current.fork(
+    specification: ZoneSpecification(
+      handleUncaughtError: (self, parent, zone, error, stack) =>
+          parent.handleUncaughtError(zone, error, stack),
+    ),
+  );
+
   final Queue<Completer<void>> _queue = Queue();
   int _running = 0;
 
@@ -100,7 +115,7 @@ final class Downloader {
   }
 
   /// Closes every connection. Running requests fail.
-  void close() => _client.close(force: true);
+  void close() => _zone.run(() => _client.close(force: true));
 
   Future<void> _acquire(CancelToken abort, Uri url) async {
     if (abort.isCancelled) throw CacheCancelledException(uri: url);
@@ -273,7 +288,8 @@ final class Downloader {
       }
     }
 
-    unawaited(send());
+    // The result belongs to the caller's zone and may be completed from any.
+    unawaited(_zone.run(send));
     return result.future;
   }
 
