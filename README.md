@@ -141,9 +141,17 @@ Cancelling:
   others alone; the request is aborted only when nobody is waiting.
 - Nothing incomplete is ever cached. A cancelled task never causes a new entry,
   though another caller sharing the download still can.
-- A `CancelToken` passed to `getOrFetch` or `prefetch` still fails that call
-  after the response has arrived, while the content is stored.
 - An existing entry is never removed by cancelling.
+
+The two ways of fetching differ once the whole response has arrived:
+
+| Cancelling then | Effect |
+|---|---|
+| A `download` task, or the token given to `download` | None: the task completes |
+| The token given to `getOrFetch` or `prefetch` | That call throws `CacheCancelledException`; the content may still be stored |
+
+A `completed` task has the content. That does not mean it is on disk: check
+`isCached`.
 
 ### When content is not cached
 

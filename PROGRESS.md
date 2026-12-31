@@ -134,6 +134,10 @@ cancellation) is committed locally and not pushed.
 - Compressed responses are refused, `Cache-Control` is ignored, and there is no
   total download time limit.
 - Connection timeout is covered by `responseTimeout` and not tested on its own.
+- Follow-up: `close` while a request is still connecting can raise an unhandled
+  `SocketException` in the zone that started the download. Callers still get
+  `CacheClosedException`. Older than Phase 8A; seen by a randomized review probe
+  on Dart 3.5.0 only, with no targeted reproduction yet.
 - Real HTTPS servers, proxies and mobile platforms are not tested.
 - A file that cannot be deleted is found only by trying, so a write can evict
   entries and still answer `full`.

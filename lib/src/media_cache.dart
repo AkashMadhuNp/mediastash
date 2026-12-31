@@ -111,6 +111,10 @@ final class MediaCache {
   /// [CacheNetworkException], [CacheTimeoutException],
   /// [CacheTooLargeException], [CacheCancelledException] or
   /// [CacheClosedException]. A failed download stores and removes nothing.
+  ///
+  /// Cancelling [cancel] fails this call at any time before it has answered,
+  /// also once the whole response has arrived, in which case the content may
+  /// still be stored. A [download] task differs: see [DownloadTask.cancel].
   Future<CachedMedia> getOrFetch(
     Uri url, {
     String? key,
@@ -126,7 +130,11 @@ final class MediaCache {
   /// It shares downloads with [getOrFetch], [prefetch] and other tasks. A
   /// cached entry completes the task without a request.
   ///
-  /// Cancelling [cancel] does what [DownloadTask.cancel] does.
+  /// Cancelling [cancel] does what [DownloadTask.cancel] does, so it has no
+  /// effect once the whole response has arrived, unlike in [getOrFetch].
+  ///
+  /// A completed task has the content, which is not necessarily cached: see
+  /// [CachedMedia.isCached].
   ///
   /// Throws an [ArgumentError] for an unusable URL or key. Every other error
   /// comes through [DownloadTask.result].
@@ -187,7 +195,8 @@ final class MediaCache {
   /// [acquireFile] finds it. The answer then says whether disk holds it: it is
   /// false where disk has no room, though [getBytes] still answers.
   ///
-  /// It behaves as [getOrFetch] does, and shares downloads with it. A disk
+  /// It behaves as [getOrFetch] does, cancellation included, and shares
+  /// downloads with it. A disk
   /// failure that left the content uncached is thrown as
   /// [CacheStorageException].
   Future<bool> prefetch(
