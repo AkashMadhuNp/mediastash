@@ -17,9 +17,13 @@ Future<Directory> sandbox() async {
   return directory;
 }
 
+/// How long to wait before calling something hung. Far longer than anything
+/// should take: flushed writes and renames can stall for many seconds on a
+/// busy machine, and these limits are only there to catch a deadlock.
+const hangLimit = Duration(seconds: 30);
+
 /// Closes [cache], failing instead of waiting for ever if it cannot.
-Future<void> closeInTime(DiskCache cache) =>
-    cache.close().timeout(const Duration(seconds: 5));
+Future<void> closeInTime(DiskCache cache) => cache.close().timeout(hangLimit);
 
 /// Creates a link to a file, or returns false where that is not allowed, as on
 /// Windows without developer mode.

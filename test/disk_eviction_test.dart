@@ -36,7 +36,7 @@ void main() {
     return cache
         .write(key, Stream.value(List.filled(size, 1)),
             expectedLength: size, expiresAt: ttl == null ? null : now.add(ttl))
-        .timeout(const Duration(seconds: 5));
+        .timeout(hangLimit);
   }
 
   /// Which of [keys] are entries, without counting as a use of them.
@@ -579,7 +579,7 @@ void main() {
       final (writing, gate) = await held(cache);
       final clearing = cache.clear();
       gate.complete();
-      await clearing.timeout(const Duration(seconds: 5));
+      await clearing.timeout(hangLimit);
       expect(await writing, WriteOutcome.discarded);
       expect(bytesOnDisk(), 0);
     });

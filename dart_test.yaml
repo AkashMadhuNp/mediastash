@@ -1,0 +1,3 @@
+# Longer than the hang guard in the tests, so that it is the guard which
+# reports a hang. See hangLimit in test/disk_test_support.dart.
+timeout: 60s

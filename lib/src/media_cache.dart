@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -8,6 +9,7 @@ import 'cache_exception.dart';
 import 'cache_source.dart';
 import 'cache_stats.dart';
 import 'cancel_token.dart';
+import 'file_lease.dart';
 import 'network/downloader.dart';
 import 'tiered/tiered_cache.dart';
 import 'write_outcome.dart';
@@ -64,6 +66,33 @@ final class MediaCache {
   /// The bytes cannot be modified.
   Future<Uint8List?> getBytes(String key) => _cache.get(key);
 
+  /// A lease on the cached file for [key], or null if disk has no fresh entry.
+  ///
+  /// The cache does not delete the file until the lease is released, so call
+  /// [CacheFileLease.release] when done with it. It never downloads: use
+  /// [prefetch] first. [getBytes] can still answer from memory where this
+  /// returns null.
+  ///
+  /// Throws [CacheStorageException] if disk cannot be read,
+  /// [CacheClosedException] once closed and an [ArgumentError] for an empty key.
+  Future<CacheFileLease?> acquireFile(String key) => _cache.acquire(key);
+
+  /// Runs [action] with the cached file for [key], or with null if there is
+  /// none, and releases it afterwards, also if [action] throws.
+  ///
+  /// Do not keep the file, or anything that has it open, past [action].
+  Future<T> withFile<T>(
+    String key,
+    FutureOr<T> Function(File? file) action,
+  ) async {
+    final lease = await acquireFile(key);
+    try {
+      return await action(lease?.file);
+    } finally {
+      await lease?.release();
+    }
+  }
+
   /// The content for [url] from the cache, downloading it if needed.
   ///
   /// Callers asking for one [key] at the same time share one download, made
@@ -107,6 +136,10 @@ final class MediaCache {
   /// Downloads [url] so that a later call finds it cached. Returns whether the
   /// cache held it when the call ended.
   ///
+  /// Content that only memory still holds is written back to disk, so that
+  /// [acquireFile] finds it. The answer then says whether disk holds it: it is
+  /// false where disk has no room, though [getBytes] still answers.
+  ///
   /// It behaves as [getOrFetch] does, and shares downloads with it. A disk
   /// failure that left the content uncached is thrown as
   /// [CacheStorageException].
@@ -120,7 +153,8 @@ final class MediaCache {
         await getOrFetch(url, key: key, headers: headers, cancel: cancel);
     final error = media.storageError;
     if (!media.isCached && error != null) throw error;
-    return media.isCached;
+    if (media.source != CacheSource.memory) return media.isCached;
+    return _cache.persist(key ?? url.toString());
   }
 
   /// Stores a copy of [bytes] under [key].
@@ -138,10 +172,13 @@ final class MediaCache {
 
   /// Removes [key]. Returns whether it was on disk.
   ///
+  /// A leased file is kept until released, but the entry is gone at once.
+  ///
   /// A download started earlier cannot bring it back.
   Future<bool> remove(String key) => _cache.remove(key);
 
-  /// Removes everything. Downloads started earlier are not stored.
+  /// Removes everything. Downloads started earlier are not stored. Leased files
+  /// are kept until released.
   Future<void> clear() => _cache.clear();
 
   /// Removes stale entries, which otherwise take up space until they are next
@@ -150,6 +187,8 @@ final class MediaCache {
 
   /// Fails every waiting download with [CacheClosedException], aborts its
   /// request, lets earlier storage calls finish and releases the directory.
+  ///
+  /// It does not wait for leases, which stay valid. See [CacheFileLease].
   ///
   /// Calling it again is allowed.
   Future<void> close() {

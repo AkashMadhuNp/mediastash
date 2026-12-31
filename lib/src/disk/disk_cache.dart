@@ -6,6 +6,7 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
 import '../cache_exception.dart';
+import '../file_lease.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
@@ -14,6 +15,7 @@ import 'disk_layout.dart';
 import 'disk_metadata.dart';
 import 'disk_recovery.dart';
 
+export '../file_lease.dart' show CacheFileLease;
 export '../write_outcome.dart';
 
 /// The points of a write at which tests can intervene.
@@ -43,6 +45,8 @@ typedef DiskContent = ({Uint8List bytes, DateTime? expiresAt});
 ///
 /// When new content of a known length does not fit, entries are evicted: stale
 /// ones first, then the least recently used.
+///
+/// A leased data file is not deleted: see [acquire].
 ///
 /// A metadata rename is what commits an entry. Nothing here guarantees that a
 /// committed entry survives a power cut.
@@ -77,6 +81,9 @@ final class DiskCache {
   final RandomAccessFile _lockHandle;
   final KeyLock _lock = KeyLock();
 
+  /// Leases outlive this instance; see [LeaseBook].
+  late final LeaseBook _leases = LeaseBook(_deleteReleased);
+
   final Map<String, DiskMetadata> _index = {};
 
   /// When each entry was last used, least recently used first.
@@ -110,6 +117,11 @@ final class DiskCache {
   int _evictions = 0;
   Future<void>? _closing;
 
+  /// Awaited at the end of [open], once it has taken over any leases. It is
+  /// static because there is no cache to set it on yet.
+  @visibleForTesting
+  static Future<void> Function()? onAttached;
+
   /// Called at each [WriteStep].
   @visibleForTesting
   Future<void> Function(WriteStep step)? onStep;
@@ -137,7 +149,8 @@ final class DiskCache {
     if (maxBytes <= 0) {
       throw ArgumentError.value(maxBytes, 'maxBytes', 'must be positive');
     }
-    final layout = DiskLayout(directory);
+    // Absolute, so that a change of working directory moves nothing.
+    final layout = DiskLayout(directory.absolute);
     final identity =
         await _storage('Could not prepare the cache directory', () async {
       for (final folder in [
@@ -158,13 +171,16 @@ final class DiskCache {
       throw const CacheStorageException('The cache directory is already open');
     }
     RandomAccessFile? handle;
+    DiskCache? opened;
     try {
       return await _storage('Could not open the cache', () async {
         handle = await layout.lockFile.open(mode: FileMode.append);
         await handle!.lock(FileLock.exclusive);
         final cache = DiskCache._(layout, maxBytes,
             invalidations ?? InvalidationTracker(), clock, identity, handle!);
-        final recovered = await recover(layout);
+        opened = cache;
+        final recovered = await recover(layout,
+            isLeased: LeaseBook.isLeased, isRetired: LeaseBook.isRetired);
         cache._index.addAll(recovered.entries);
         cache._held.addAll(recovered.held);
         for (final metadata in recovered.entries.values) {
@@ -178,9 +194,21 @@ final class DiskCache {
           cache._markStuck(File(path), size);
         }
         await cache._loadRecency();
+        final entries = {
+          for (final entry in cache._index.values) entry.dataName,
+        };
+        await cache._leases.attach(
+          isEntry: entries.contains,
+          isHeld: (name) =>
+              recovered.held.containsKey(DiskLayout.hashOfDataName(name)),
+          locate: layout.dataFile,
+        );
+        await onAttached?.call();
         return cache;
       });
     } catch (_) {
+      // Leases it took over must be free for the next open.
+      opened?._leases.detach();
       _openDirectories.remove(identity);
       await handle?.close();
       rethrow;
@@ -226,6 +254,23 @@ final class DiskCache {
           'Could not read an entry', () => entry.file.readAsBytes());
       _use(hash);
       return (bytes: bytes, expiresAt: entry.expiresAt);
+    });
+  }
+
+  /// A lease on the file of the entry for [key], or null if there is none or
+  /// it is stale.
+  ///
+  /// The file is not deleted until every lease on it is released, whatever
+  /// happens to the entry.
+  Future<CacheFileLease?> acquire(String key) async {
+    final hash = _checkedHash(key);
+    // Eviction, removal and replacement of this key take the same lock, so
+    // none of them can come between finding the file and claiming it.
+    return _lock.withKey(hash, () async {
+      final entry = await _fresh(hash);
+      if (entry == null) return null;
+      _use(hash);
+      return _leases.lease(entry.file, entry.sizeBytes);
     });
   }
 
@@ -346,6 +391,8 @@ final class DiskCache {
           await onRelease?.call();
         });
       } finally {
+        // Before the directory can be opened again.
+        _leases.detach();
         _openDirectories.remove(_identity);
       }
     });
@@ -442,7 +489,8 @@ final class DiskCache {
       _heldBytes -
       _stuckBytes -
       _removingBytes -
-      _pendingBytes;
+      _pendingBytes -
+      _leases.retiredBytes;
 
   /// Reserves [length] bytes, evicting if needed. Returns why it could not, or
   /// null once reserved.
@@ -482,7 +530,9 @@ final class DiskCache {
     while (wanted()) {
       var evictable = 0;
       for (final MapEntry(:key, :value) in _index.entries) {
-        if (!tried.contains(key) && !_writing.containsKey(key)) {
+        if (!tried.contains(key) &&
+            !_writing.containsKey(key) &&
+            !_isLeased(value)) {
           evictable += value.sizeBytes;
         }
       }
@@ -503,6 +553,11 @@ final class DiskCache {
         final metadata = _index[victim];
         // Removed, or no longer needed, while this waited its turn.
         if (metadata == null || !wanted() || _removingBytes > 0) return;
+        // Leased after it was chosen.
+        if (_isLeased(metadata)) {
+          tried.add(victim);
+          return;
+        }
         if (_victimUsed) {
           if (usedOnce.add(victim)) return;
           // In use every time. It stays only if nothing has gone yet; giving
@@ -533,11 +588,15 @@ final class DiskCache {
     String? oldest;
     for (final hash in _recency.keys) {
       if (excluded.contains(hash) || _writing.containsKey(hash)) continue;
+      if (_isLeased(_index[hash]!)) continue;
       if (_isStale(_index[hash]!)) return hash;
       oldest ??= hash;
     }
     return oldest;
   }
+
+  bool _isLeased(DiskMetadata metadata) =>
+      LeaseBook.isLeased(_layout.dataFile(metadata.dataName));
 
   bool _isStale(DiskMetadata metadata) {
     final expiresAt = metadata.expiresAt;
@@ -737,41 +796,78 @@ final class DiskCache {
   /// Deletes data that was held for unreadable metadata, now that the metadata
   /// has been replaced or removed.
   Future<void> _releaseHeld(String hash, {String? keep}) async {
-    final size = _held.remove(hash);
+    var size = _held.remove(hash);
     if (size == null) return;
     try {
       final kept = <File>[];
       await for (final entity in _layout.data.list(followLinks: false)) {
         final name = p.basename(entity.path);
-        if (entity is File &&
-            name != keep &&
-            DiskLayout.hashOfDataName(name) == hash &&
-            !await _discard(entity)) {
-          kept.add(entity);
+        if (entity is! File ||
+            name == keep ||
+            DiskLayout.hashOfDataName(name) != hash ||
+            // Counted by the lease book already.
+            LeaseBook.isRetired(entity)) {
+          continue;
         }
+        if (LeaseBook.isLeased(entity)) {
+          final length = await entity.length();
+          if (_leases.retire(entity)) {
+            // From the held count to the retired count, with nothing awaited
+            // between, so that it is never counted twice.
+            _heldBytes -= length;
+            size = size! - length;
+            continue;
+          }
+        }
+        if (!await _discard(entity)) kept.add(entity);
       }
       for (final file in kept) {
         _markStuck(file, await file.length());
       }
-      _heldBytes -= size;
+      _heldBytes -= size!;
     } on FileSystemException {
       // They stay counted; recovery will deal with them.
     }
   }
 
   /// Deletes a replaced or removed data file, whose size is counted as being
-  /// removed. One that stays because it is in use is counted as stuck.
+  /// removed, unless it is leased.
   Future<void> _discardData(DiskMetadata old) async {
     final file = _layout.dataFile(old.dataName);
+    if (_leases.retire(file)) {
+      // Counted by the lease book from here on.
+      _removingBytes -= old.sizeBytes;
+      _wakeEviction();
+      return;
+    }
+    await _deleteCounted(file, old.sizeBytes);
+  }
+
+  /// Deletes a retired file whose last lease has just been released.
+  Future<void> _deleteReleased(File file, int size, [Future<void>? after]) {
+    // Counted at once, so that the space is not taken for free.
+    _removingBytes += size;
+    return _deleteCounted(file, size, after);
+  }
+
+  /// Deletes a file counted in [_removingBytes]. One that stays because it is
+  /// in use is counted as stuck.
+  Future<void> _deleteCounted(File file, int size,
+      [Future<void>? after]) async {
     var gone = false;
     try {
+      if (after != null) await after;
       gone = await _discard(file);
     } finally {
-      _removingBytes -= old.sizeBytes;
-      if (!gone) _markStuck(file, old.sizeBytes);
-      _removal?.complete();
-      _removal = null;
+      _removingBytes -= size;
+      if (!gone) _markStuck(file, size);
+      _wakeEviction();
     }
+  }
+
+  void _wakeEviction() {
+    _removal?.complete();
+    _removal = null;
   }
 
   void _markStuck(File file, int size) {
@@ -789,6 +885,8 @@ final class DiskCache {
   /// Deletes a regular file that no longer matters, and returns false if it is
   /// still there. Recovery deals with what is left.
   Future<bool> _discard(File file) async {
+    // The last guard: whatever led here, a leased name is not deleted.
+    if (LeaseBook.isLeased(file)) return false;
     try {
       final type = await FileSystemEntity.type(file.path, followLinks: false);
       if (type == FileSystemEntityType.file) {
@@ -799,7 +897,10 @@ final class DiskCache {
     } on PathNotFoundException {
       return true;
     } on FileSystemException {
-      return false;
+      // Another delete of the same file may have got there first, which Windows
+      // can report as access denied.
+      return await FileSystemEntity.type(file.path, followLinks: false) ==
+          FileSystemEntityType.notFound;
     }
   }
 

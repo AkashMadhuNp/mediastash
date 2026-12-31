@@ -18,7 +18,8 @@ enum WriteOutcome {
   /// The content alone exceeds the capacity. Any older entry is kept.
   tooLarge,
 
-  /// Room for the content could not be made. Any older entry is kept. Where a
-  /// file could not be deleted, other entries may already have been evicted.
+  /// Room for the content could not be made, for instance because the rest is
+  /// leased. Any older entry is kept. Where a file could not be deleted or was
+  /// leased meanwhile, other entries may already have been evicted.
   full,
 }

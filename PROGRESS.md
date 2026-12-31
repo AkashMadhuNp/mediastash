@@ -1,9 +1,9 @@
 # Progress
 
-## Status (30 Dec 2026)
+## Status (31 Dec 2026)
 
-Phase 7a (disk eviction) is implemented and awaiting review. Phase 6 is
-committed locally and not pushed. File leases (Phase 7b) have not started.
+Phases 1 to 7a are committed and pushed. Phase 7b (file leases) is implemented
+and awaiting review; it is not committed.
 
 ## Completed phases
 
@@ -26,6 +26,8 @@ committed locally and not pushed. File leases (Phase 7b) have not started.
   `CacheTooLargeException`.
 - Phase 7a: disk eviction (stale first, then least recently used), recency
   saved as file times, and `CacheStats.diskEvictions`.
+- Phase 7b (awaiting review): file leases with `acquireFile`, `withFile` and
+  `CacheFileLease`; `prefetch` writes content only memory holds back to disk.
 
 ## Architecture decisions
 
@@ -50,17 +52,22 @@ committed locally and not pushed. File leases (Phase 7b) have not started.
 - Phase 5 takes a loader callback. Networking is not part of it.
 - Downloads are buffered up to `maxDownloadBytes`, not streamed to disk.
 - Compressed responses are refused.
-- `acquireFile` waits for leases in Phase 7b.
+- `acquireFile` returns a lease, never a bare file.
 - Recency is the data file's modification time, not a metadata field.
 - Memory may keep an entry that disk has evicted.
 - Entries being written are not evicted.
+- A lease is on a data file, not on a key. A leased file that stops being an
+  entry is kept until released.
+- Leases are held for the whole isolate, keyed by data file name, so that they
+  outlive the cache and do not depend on how the directory is spelled.
+- `close` does not wait for leases. No timers or finalizers release them.
 
-## Test results (30 Dec 2026, Windows)
+## Test results (31 Dec 2026, Windows)
 
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 316 passed, none skipped | 316 passed |
+| `dart test` | 376 passed, none skipped | 376 passed |
 | `dart format` | applied | no changes needed |
 
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
@@ -77,9 +84,41 @@ committed locally and not pushed. File leases (Phase 7b) have not started.
   covers the first: the length check behind `dart:io`'s own, and automatic
   decompression behind the `Content-Encoding` check.
 
+- Phase 7b: 27 lease safeguards were broken the same way. A test failed for 23.
+  The other four are a second guard against deleting a leased file, two cleanup
+  branches with nothing to observe, and the check for a delete that lost a race,
+  which a test cannot force.
+  Independent reviews found ways to delete a leased file, to pass the budget and
+  to miscount it; those reproduced are fixed.
+- Flushed writes and renames can stall for many seconds on the test machine.
+  The tests' hang guard is 30 seconds (`hangLimit`), with a 60 second limit per
+  test. It was 5 and 30. Two tests also assumed that file work finishes within a
+  few turns of the event queue; they now wait for the state they need.
+
 ## Known limitations
 
-- Files of cached content cannot be opened directly yet.
+- Leases are local to one isolate. They do not stop another process, or another
+  isolate, from deleting files; after `close`, another process that opens the
+  directory deletes retired ones.
+- A forgotten lease keeps its bytes until the process ends.
+- Copied cache directories used in the same isolate as their originals are not
+  supported: bytes may be miscounted and copied files left until a later open.
+- An entry leased or removed while leased during an eviction can leave it short:
+  entries already evicted stay gone and the write answers `full`.
+- A leased file is named `<hash>-<random>.data` whatever it holds. Players that
+  choose a decoder by extension may refuse it. No player has been tried.
+- Android, iOS, macOS and Linux all need validation before leases are relied on
+  there: the suite, an open leased file through eviction, removal and reopening,
+  and the intended players opening a `.data` file.
+- Leases on an open file were tested on Windows only, which also refuses to
+  delete an open file. Protection on POSIX rests on the same code, untested.
+- When two deletes of one file overlap, Windows fails one of them. If the file
+  still seems to be there at that moment its bytes stay counted until the next
+  write of known length that needs the space.
+- A delete that fails with no cache open, followed by the directory being
+  renamed and unreadable metadata, leaves the file uncounted until the open
+  after. Found by reading the code.
+- A download cannot go straight to a leased file.
 - A download is held in memory.
 - Compressed responses are refused, `Cache-Control` is ignored, and there is no
   total download time limit.
@@ -111,7 +150,6 @@ committed locally and not pushed. File leases (Phase 7b) have not started.
 
 ## Remaining tasks
 
-- Phase 7b: file leases.
 - Phase 8: invalidation and close races.
 - Phase 9: stress tests and benchmarks.
 - Phase 10: example app and documentation.

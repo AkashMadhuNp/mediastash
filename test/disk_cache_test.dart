@@ -233,7 +233,14 @@ void main() {
       final slow = StreamController<List<int>>();
       final first = cache.write('a', slow.stream);
       slow.add(filled(6));
-      await pumpEventQueue();
+      // Content reaches the temporary file only once its space is taken. The
+      // file is opened first, which pumping the event queue does not wait for.
+      while (!DiskLayout(directory)
+          .temp
+          .listSync()
+          .any((file) => file is File && file.lengthSync() == 6)) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
       expect(await cache.write('b', of(filled(5))), WriteOutcome.full);
       await slow.close();
       expect(await first, WriteOutcome.stored);
@@ -501,7 +508,12 @@ void main() {
       final cache = await open();
       final gate = Completer<void>();
       final reached = Completer<void>();
+      final streamed = Completer<void>();
+      var written = 0;
       cache.onStep = (step) async {
+        if (step == WriteStep.dataWritten && ++written == 2) {
+          streamed.complete();
+        }
         if (step == WriteStep.dataRenamed && !reached.isCompleted) {
           reached.complete();
           await gate.future;
@@ -510,9 +522,9 @@ void main() {
       final first = cache.write('a', of([1]));
       await reached.future;
       final second = cache.write('a', of([2]));
+      // Once the second has finished streaming it goes on to queue for the lock.
+      await streamed.future;
       await pumpEventQueue();
-      // Let the second finish streaming and queue for the lock.
-      await Future<void>.delayed(const Duration(milliseconds: 100));
       final closing = closeInTime(cache);
       gate.complete();
       expect(await first, WriteOutcome.stored);

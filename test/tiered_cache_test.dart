@@ -12,7 +12,7 @@ import 'disk_test_support.dart';
 
 /// Fails instead of waiting for ever.
 extension<T> on Future<T> {
-  Future<T> get soon => timeout(const Duration(seconds: 5));
+  Future<T> get soon => timeout(hangLimit);
 }
 
 void main() {

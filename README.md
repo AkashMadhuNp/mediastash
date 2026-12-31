@@ -49,6 +49,8 @@ directory at a time, within one isolate.
 | `getOrFetch(url)` | Returns cached content, downloading it if needed |
 | `prefetch(url)` | The same, returning only whether it is now cached |
 | `getBytes(key)` | Returns cached content or null; never downloads |
+| `acquireFile(key)` | Returns a lease on the cached file, or null; never downloads |
+| `withFile(key, action)` | Runs `action` with the file and releases it afterwards |
 | `put(key, bytes)` | Stores content of your own |
 | `remove(key)`, `clear()` | Removes content; an older download cannot restore it |
 | `removeExpired()` | Frees the space of stale entries |
@@ -94,6 +96,55 @@ Room is made before the content is written, so entries can be evicted even
 though the new content ends up not stored: the disk fails, the key is removed
 meanwhile, or a file that was to be evicted cannot be deleted.
 
+### Using a cached file
+
+To hand a file to a player or anything else that reads from disk, lease it. The
+cache does not delete a leased file.
+
+```dart
+final url = Uri.parse('https://example.com/clip.mp4');
+await cache.prefetch(url);
+
+final lease = await cache.acquireFile(url.toString());
+if (lease == null) {
+  // Not on disk: it did not fit, or has been evicted or removed since.
+  return;
+}
+try {
+  await play(lease.file); // Your code. Close the file before returning.
+} finally {
+  await lease.release();
+}
+```
+
+For a use that fits in one function, `withFile` releases for you:
+
+```dart
+final size = await cache.withFile(url.toString(), (file) async {
+  if (file == null) return null;
+  return file.length();
+});
+```
+
+- **Release every lease**, after closing whatever has the file open. A lease
+  kept by a long-lived object such as a player is released when that object is
+  disposed. A forgotten one keeps its file until the process ends.
+- Releasing twice does nothing. After release, `lease.file` throws.
+- Several leases on one file are independent; the file stays until the last goes.
+- Eviction skips leased files. If there is no room without them, a write answers
+  `full`.
+- `put`, a download, `remove`, `clear` and expiry change the entry at once. A
+  leased file is kept for its holders and deleted on release. Until then it
+  counts against `maxDiskBytes`, so replacing it needs room for both.
+- `close` neither waits for leases nor ends them.
+- Treat the file as read-only. Leases work within one isolate and do not stop
+  other processes or your own code from deleting files.
+- **The file name ends in `.data`,** whatever the content is, and there is no
+  way to choose another. A player or library that picks a decoder by extension
+  may refuse the file or misread it. Check yours with the real media first.
+- Leases have been tested on Windows only. Validate on Android, iOS, macOS and
+  Linux before relying on them there.
+
 ## Errors
 
 All errors but a bad argument are subtypes of `CacheException`. Keep a fallback
@@ -128,8 +179,8 @@ strings and user info.
 
 ## Not yet
 
-File access to cached content, resumed downloads, HLS,
-widgets and web support.
+Downloading straight to a file, resumed downloads, HLS, widgets and web
+support.
 
 The rules behind the behaviour are in [doc/design.md](doc/design.md).
 

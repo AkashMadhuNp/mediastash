@@ -28,7 +28,7 @@ void main() {
     int limit = 100,
     int retries = 0,
     int slots = 4,
-    Duration response = const Duration(seconds: 5),
+    Duration response = hangLimit,
   }) async {
     final cache = await openForTest(
       directory: directory,

@@ -111,6 +111,39 @@ final class TieredCache {
     return found?.bytes;
   }
 
+  /// A lease on the file disk holds for [key], or null if it has none.
+  ///
+  /// It does not wait for a running [getOrLoad], and memory is not used.
+  Future<CacheFileLease?> acquire(String key) async {
+    _check(key);
+    final lease = await _lock.withKey(key, () => _disk.acquire(key));
+    _count(lease == null ? null : CacheSource.disk);
+    return lease;
+  }
+
+  /// Writes content that only memory holds back to disk, keeping its expiry.
+  /// Returns whether disk then has an entry for [key].
+  Future<bool> persist(String key) async {
+    _check(key);
+    return _lock.withKey(key, () async {
+      if (_disk.contains(key)) return true;
+      // Drops it if stale.
+      if (_memory.get(key) == null) return false;
+      final held = _memory.take(key)!;
+      try {
+        final outcome = await _disk.write(
+          key,
+          Stream.value(held.bytes),
+          expiresAt: held.expiresAt,
+          expectedLength: held.bytes.length,
+        );
+        return outcome == WriteOutcome.stored;
+      } finally {
+        _memory.put(key, held.bytes, expiresAt: held.expiresAt);
+      }
+    });
+  }
+
   /// The content for [key], calling [load] if it is not cached.
   ///
   /// Callers asking for one key while this is running share a single lookup

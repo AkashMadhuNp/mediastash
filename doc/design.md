@@ -32,8 +32,7 @@ not the download.
    no request.
 6. One token may cover several calls. Cancelling twice, or after a future has
    completed, does nothing.
-7. A cancelled `acquireFile` never creates a lease, so there is nothing to
-   release.
+7. `acquireFile` takes no token: it never waits for the network.
 8. `close()` fails every waiting caller with `CacheClosedException`.
 
 Callers with the same key share one download, which uses the first caller's
@@ -202,8 +201,8 @@ subfolders is a link or junction.
   not supported and not tested.
 - **Changes from outside while open.** Folders are checked for links at `open`
   only.
-- **Returned files.** A file from `lookup` can be replaced or removed by a later
-  call, or evicted. Leases (Phase 7b) address this.
+- **Returned files.** A file from the internal `lookup` can be replaced, removed
+  or evicted by a later call. A leased file cannot; see "File leases".
 - **Platforms.** Tested on Windows only.
 
 ## Memory over disk
@@ -316,6 +315,97 @@ returns only a complete, non-empty body with status 200 or 203.
 A body with neither a length nor chunked framing ends when the connection does,
 so a cut there cannot be told from the end.
 
+## File leases
+
+`lib/src/file_lease.dart`, with the disk cache. A lease is a claim on **one data
+file**, not on a key: while it is held the cache does not delete that file.
+
+```
+acquireFile(key) -> lease on the key's current data file, or null
+lease.release()  -> gives up the claim; the last one frees a retired file
+```
+
+A leased file is in one of two states:
+
+| State | Meaning | Counted as |
+|---|---|---|
+| current | The entry for its key | that entry |
+| retired | Replaced, removed, expired or cleared while leased | retired bytes |
+
+A retired file is never served again and cannot be leased again. It is deleted
+when its last lease is released. Both states count against `maxBytes`.
+
+### What each operation does to a leased file
+
+| Operation | Effect |
+|---|---|
+| Eviction | The entry is skipped and is not counted as evictable |
+| `put` or download of the key | New file and entry; the old file is retired |
+| `remove`, `clear`, expiry | Entry gone at once; the file is retired |
+| `close` | Completes; leases stay valid in this isolate |
+| Open again, same isolate | Retired files are kept and counted |
+| Open under another path (link, junction) | The same |
+| Release after `close` | A retired file is deleted |
+| Process ends | Leases are gone; the next `open` deletes retired files |
+
+`close` neither waits for leases nor refuses: a forgotten lease would make either
+one hang or fail for good. So leases are held in one registry for the isolate,
+which outlives the cache and does not depend on how the directory is spelled. It
+is kept by data file name, which is unique to one write, and **no file whose name
+is leased is deleted**.
+
+When a key's metadata cannot be read at `open`, its data is held: kept and
+counted, because any of it may be the entry. A file already known to be retired
+is the exception. It stays retired, is counted as such and not as held, and is
+deleted on release.
+
+A copy of a cache directory has the same names. Using copies in the same isolate
+is not supported: bytes may be miscounted against `maxBytes`, and a copied file
+may stay on disk until a later open. Nothing leased is deleted.
+
+A forgotten lease keeps its bytes until the process ends, and can make writes
+answer `full`. There are no timers or finalizers: releasing a file because the
+lease object was collected would delete a file a player may still have open.
+
+### Locks
+
+Order: `TieredCache` key lock, `_space`, disk key lock. The registry is only
+touched synchronously and needs no lock.
+
+- A lease is taken under the disk key lock, with nothing awaited between finding
+  the entry and recording the claim. Eviction, removal and replacement of that
+  key hold the same lock, so each runs wholly before (no file to lease) or
+  wholly after (they see the claim).
+- Taking a lease does not wait for `_space`, so it is not held up by writes or
+  evictions of other keys.
+- Release is synchronous bookkeeping followed, for a retired file, by one
+  delete. It takes no lock: nothing else refers to a retired file.
+
+**Limit:** an entry leased or removed while leased *during* an eviction can
+leave that eviction short. Entries already evicted stay gone and the write is
+answered `full`. The leased file itself is safe.
+
+### Scope
+
+Protection is logical and local to one isolate. It does not stop another
+process, another isolate or the application from deleting the file, and after
+`close` another process that opens the directory will delete retired files. On
+Linux, macOS, Android and iOS file locks belong to the process, so another
+isolate could open the directory even before `close`; several isolates are not
+supported. On
+Windows an open file cannot be deleted anyway; on Linux, macOS, Android and iOS
+it can, and only the lease prevents it.
+
+### Not yet validated
+
+- **`.data` extension.** A leased file keeps its internal name,
+  `<hash>-<random>.data`, whatever it holds. Players and libraries that choose a
+  decoder by extension may refuse it. No player has been tried.
+- **Android, iOS, macOS and Linux.** Nothing has been run there. Each needs the
+  test suite, a check that an open leased file survives eviction, removal and
+  reopening, and a check that the intended players open a `.data` file. Windows
+  refuses to delete an open file, so its results cannot stand in for the others.
+
 ## Public API
 
 - The key is the URL unless `key` is given. A key identifies content: callers
@@ -328,12 +418,13 @@ so a cut there cannot be told from the end.
   downloads.
 - `close` fails waiting callers, aborts their requests, closes connections and
   lets earlier storage calls finish.
-- `acquireFile` is not offered yet. Without leases a returned file could be
-  deleted while in use.
+- `acquireFile` returns a lease, or null if disk has no fresh entry. It never
+  downloads. Memory may still hold content that has no file; `prefetch` writes
+  such content back.
+- `withFile` releases for the caller, including when the action throws.
 
 ## Open points
 
-- What `acquireFile` returns for removal rule 3, where nothing was stored. The
-  disk cache currently deletes the temporary file. Decide in Phase 7.
-- Rule 5 of "Removal" and rule 7 of "Cancellation" concern leases, which do not
-  exist yet.
+- Downloading straight to a leased file (`acquireOrFetchFile`), including what it
+  returns when the content cannot be stored.
+- Data files end in `.data`. Some players choose a decoder by extension.

@@ -4,16 +4,18 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import 'disk_test_support.dart';
+
 /// Fails instead of waiting for ever.
 extension Soon<T> on Future<T> {
-  Future<T> get soon => timeout(const Duration(seconds: 5));
+  Future<T> get soon => timeout(hangLimit);
 }
 
 /// Waits until [condition] holds.
 Future<void> eventually(bool Function() condition) async {
   final watch = Stopwatch()..start();
   while (!condition()) {
-    if (watch.elapsed > const Duration(seconds: 5)) fail('never happened');
+    if (watch.elapsed > hangLimit) fail('never happened');
     await Future<void>.delayed(const Duration(milliseconds: 5));
   }
 }

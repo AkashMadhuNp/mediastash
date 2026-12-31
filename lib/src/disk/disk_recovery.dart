@@ -28,7 +28,15 @@ final class RecoveryResult {
 /// Links, folders and unknown names are never touched or followed. Anything
 /// that cannot be read is kept, together with the data it might refer to.
 /// Running it again changes nothing.
-Future<RecoveryResult> recover(DiskLayout layout) async {
+///
+/// Data files that [isLeased] are in use and are not deleted. It is asked at the
+/// moment of deleting. Those that [isRetired] are counted by whoever holds the
+/// leases, so they are neither counted as held nor deleted here.
+Future<RecoveryResult> recover(
+  DiskLayout layout, {
+  bool Function(File file)? isLeased,
+  bool Function(File file)? isRetired,
+}) async {
   // List everything before deleting anything: a failed listing must not make
   // files look unreferenced.
   Future<List<FileSystemEntity>> list(Directory directory) =>
@@ -121,6 +129,7 @@ Future<RecoveryResult> recover(DiskLayout layout) async {
     final hash = DiskLayout.hashOfDataName(name)!;
     if (result.entries[hash]?.dataName == name) continue;
     if (protected.contains(hash)) {
+      if (isRetired?.call(file) ?? false) continue;
       var size = 0;
       try {
         size = await file.length();
@@ -128,7 +137,9 @@ Future<RecoveryResult> recover(DiskLayout layout) async {
         // Unknown size; it cannot be counted.
       }
       result.held[hash] = (result.held[hash] ?? 0) + size;
-    } else {
+    } else if (!(isLeased?.call(file) ?? false) &&
+        !(isRetired?.call(file) ?? false)) {
+      // A retired one may be in the middle of being deleted by its release.
       await deleteOrCount(file);
     }
   }
