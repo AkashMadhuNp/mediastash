@@ -48,6 +48,7 @@ directory at a time, within one isolate.
 | `MediaCache.open` | Opens a cache in a directory and repairs it after a crash |
 | `getOrFetch(url)` | Returns cached content, downloading it if needed |
 | `prefetch(url)` | The same, returning only whether it is now cached |
+| `download(url)` | The same, returning a task with progress and cancellation |
 | `getBytes(key)` | Returns cached content or null; never downloads |
 | `acquireFile(key)` | Returns a lease on the cached file, or null; never downloads |
 | `withFile(key, action)` | Runs `action` with the file and releases it afterwards |
@@ -79,6 +80,70 @@ token.cancel(); // request completes with CacheCancelledException
 
 Cancelling affects only your call. The download is aborted when nobody else
 wants it.
+
+### Progress and cancellation
+
+`download` does what `getOrFetch` does and returns a `DownloadTask` to watch and
+cancel it:
+
+```dart
+final task = cache.download(Uri.parse('https://example.com/clip.mp4'));
+final watching = task.progressUpdates.listen((progress) {
+  final percent = progress.percent;
+  // Null while the server has not given a size.
+  print(percent == null
+      ? '${progress.receivedBytes} bytes'
+      : '${percent.round()}%');
+});
+
+// Later, for example when the screen closes:
+// task.cancel();
+
+try {
+  final media = await task.result;
+  print('${media.bytes.length} bytes, cached: ${media.isCached}');
+} on CacheCancelledException {
+  // You cancelled.
+} on CacheException catch (error) {
+  print(error);
+} finally {
+  await watching.cancel();
+}
+```
+
+| `task.state` | Meaning |
+|---|---|
+| `pending` | Looking in the cache, waiting for a slot or for the server |
+| `downloading` | The content is arriving, or is being stored |
+| `completed` | `result` has the content, from the network or the cache |
+| `cancelled` | You cancelled |
+| `failed` | `result` has the error |
+
+Progress:
+
+- `progressUpdates` gives the current value, then changes, and ends when the
+  task finishes. It carries no errors; use `result` or `state`.
+- A known size is reported in steps of at least 1%, an unknown one in steps of
+  at least 64 KiB, so it can trail what has arrived.
+- On completion `received` and `total` both equal the content's length.
+- A retried request starts again from zero.
+
+Cancelling:
+
+- Until the whole response has arrived, `task.cancel()` takes effect at once:
+  the state is `cancelled` and `result` fails with `CacheCancelledException`.
+  Before or during the request and between retries, it stops the network work
+  if nobody else is waiting.
+- Once the whole response has arrived, the content is being stored and
+  `task.cancel()` does nothing: the task completes. Check `isCached`, as storing
+  can still fail. On a finished task it does nothing either.
+- Tasks and calls for one key share a download. Cancelling yours leaves the
+  others alone; the request is aborted only when nobody is waiting.
+- Nothing incomplete is ever cached. A cancelled task never causes a new entry,
+  though another caller sharing the download still can.
+- A `CancelToken` passed to `getOrFetch` or `prefetch` still fails that call
+  after the response has arrived, while the content is stored.
+- An existing entry is never removed by cancelling.
 
 ### When content is not cached
 

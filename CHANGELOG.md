@@ -11,4 +11,6 @@ Unreleased.
   eviction, replacement, removal or clearing until it is released.
 - HTTP downloading with shared requests, a concurrency limit, timeouts,
   retries, a size limit and cancellation with `CancelToken`.
+- Download tasks: `download` returns a `DownloadTask` with state, progress and
+  cancellation.
 - `CacheConfig`, `CacheStats` and the `CacheException` types.

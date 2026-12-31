@@ -2,8 +2,8 @@
 
 ## Status (31 Dec 2026)
 
-Phases 1 to 7a are committed and pushed. Phase 7b (file leases) is implemented
-and awaiting review; it is not committed.
+Phases 1 to 7b are committed and pushed. Phase 8A (download progress and
+cancellation) is committed locally and not pushed.
 
 ## Completed phases
 
@@ -26,8 +26,10 @@ and awaiting review; it is not committed.
   `CacheTooLargeException`.
 - Phase 7a: disk eviction (stale first, then least recently used), recency
   saved as file times, and `CacheStats.diskEvictions`.
-- Phase 7b (awaiting review): file leases with `acquireFile`, `withFile` and
+- Phase 7b: file leases with `acquireFile`, `withFile` and
   `CacheFileLease`; `prefetch` writes content only memory holds back to disk.
+- Phase 8A: `download`, `DownloadTask`, `DownloadProgress`
+  and `DownloadState`.
 
 ## Architecture decisions
 
@@ -56,6 +58,10 @@ and awaiting review; it is not committed.
 - Recency is the data file's modification time, not a metadata field.
 - Memory may keep an entry that disk has evicted.
 - Entries being written are not evicted.
+- A download task is a handle on the existing shared load; progress belongs to
+  the load, state and cancellation to the task.
+- A task cannot be cancelled once the whole response has arrived, so it ends
+  cancelled with no entry of its own, or completed. `getOrFetch` is unchanged.
 - A lease is on a data file, not on a key. A leased file that stops being an
   entry is kept until released.
 - Leases are held for the whole isolate, keyed by data file name, so that they
@@ -67,7 +73,7 @@ and awaiting review; it is not committed.
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 376 passed, none skipped | 376 passed |
+| `dart test` | 417 passed, none skipped | 417 passed |
 | `dart format` | applied | no changes needed |
 
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
@@ -84,6 +90,9 @@ and awaiting review; it is not committed.
   covers the first: the length check behind `dart:io`'s own, and automatic
   decompression behind the `Content-Encoding` check.
 
+- Phase 8A: the new safeguards were broken on purpose in a copy; a test failed
+  for each. Independent review found that `result` never completed for a
+  listener in another error zone; fixed.
 - Phase 7b: 27 lease safeguards were broken the same way. A test failed for 23.
   The other four are a second guard against deleting a leased file, two cleanup
   branches with nothing to observe, and the check for a delete that lost a race,
@@ -120,6 +129,8 @@ and awaiting review; it is not committed.
   after. Found by reading the code.
 - A download cannot go straight to a leased file.
 - A download is held in memory.
+- A cancelled download cannot be resumed; the bytes received are discarded.
+- Progress is in steps, and restarts from zero when a request is retried.
 - Compressed responses are refused, `Cache-Control` is ignored, and there is no
   total download time limit.
 - Connection timeout is covered by `responseTimeout` and not tested on its own.
@@ -150,6 +161,7 @@ and awaiting review; it is not committed.
 
 ## Remaining tasks
 
+- Phase 8B: resumable downloads.
 - Phase 8: invalidation and close races.
 - Phase 9: stress tests and benchmarks.
 - Phase 10: example app and documentation.

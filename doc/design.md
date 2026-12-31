@@ -315,6 +315,51 @@ returns only a complete, non-empty body with status 200 or 203.
 A body with neither a length nor chunked framing ends when the connection does,
 so a cut there cannot be told from the end.
 
+## Download tasks
+
+`lib/src/download_task.dart` and `lib/src/internal/progress_feed.dart`.
+
+`MediaCache.download` runs the same path as `getOrFetch` and wraps it in a
+handle. It adds no second way to fetch or store.
+
+```
+pending -> downloading -> completed | cancelled | failed
+pending ----------------> completed | cancelled | failed
+```
+
+- **State is per caller.** Each task has its own cancel token, passed to the
+  shared load as that caller's `cancel`.
+- **`cancel` is final at once, or has no effect.** The task ends before the load
+  hears of it, so a cancelled task cannot later complete. The boundary is the end
+  of the response: the downloader marks the feed in the same step that stops
+  listening for an abort, and from then on a task ignores `cancel`. A cancelled
+  task therefore never causes a new entry. This applies to tasks only: a token on
+  `getOrFetch` or `prefetch` behaves as under "Cancellation".
+- **Progress is per load.** Each load has one `ProgressFeed`, created by whoever
+  starts it, `getOrFetch` included, so a task that joins later sees the current
+  value. A task stops listening when it finishes.
+- **Throttling** is in the feed: the first value, the last of a known size, a new
+  size and a restart pass; otherwise an advance of 1% or of 64 KiB.
+- **`progressUpdates`** is a stream per listener that starts with the current
+  value. It never carries an error, so ignoring it cannot raise one. An error on
+  `result` that nobody awaits is ignored too.
+- **Error zones.** As with shared loads, the task keeps a function that returns
+  or throws, and `result` is made in the caller's zone.
+
+### Where cancelling takes effect
+
+| When the last caller cancels | Result |
+|---|---|
+| Before the request | None is sent |
+| Waiting for a slot | It never starts |
+| Connecting, or waiting for headers | The request is aborted |
+| While the body arrives | The connection is closed; nothing is stored |
+| Between retries | No further request |
+| The body is complete, or being written | No effect: the task completes |
+
+A download is held in memory, so there is no temporary file until the content is
+complete. The disk write then follows the usual write order.
+
 ## File leases
 
 `lib/src/file_lease.dart`, with the disk cache. A lease is a claim on **one data

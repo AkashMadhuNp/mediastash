@@ -13,6 +13,7 @@ import '../disk/disk_cache.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
+import '../internal/progress_feed.dart';
 import '../memory/memory_cache.dart';
 
 /// The answer to [TieredCache.getOrLoad].
@@ -163,11 +164,16 @@ final class TieredCache {
   /// [abandoned] is for this caller's own [load]: it is cancelled when nobody
   /// is waiting for that load any more, or the cache closes, so that the work
   /// can be stopped. It is ignored if this caller joins a running load.
+  ///
+  /// [progress] is likewise fed by this caller's own [load]. [joined] is given
+  /// the feed of whichever load this caller waits for, if it waits for one.
   Future<CacheResult> getOrLoad(
     String key,
     Future<Uint8List> Function() load, {
     CancelToken? cancel,
     CancelToken? abandoned,
+    ProgressFeed? progress,
+    void Function(ProgressFeed feed)? joined,
   }) async {
     _check(key);
     if (cancel != null && cancel.isCancelled) {
@@ -183,11 +189,12 @@ final class TieredCache {
     }
     var flight = _inFlight[key];
     if (flight == null) {
-      flight = _Load(abandoned);
+      flight = _Load(abandoned, progress ?? ProgressFeed());
       _inFlight[key] = flight;
       _waiting.add(flight);
       unawaited(_run(key, flight, load));
     }
+    joined?.call(flight.progress);
     try {
       final answer = await _wait(key, flight, cancel);
       final result = answer();
@@ -455,7 +462,10 @@ final class TieredCache {
 
 /// One load shared by its callers.
 final class _Load {
-  _Load(this.stop);
+  _Load(this.stop, this.progress);
+
+  /// How much of the content has arrived.
+  final ProgressFeed progress;
 
   /// Cancelled to stop the work of this load.
   final CancelToken? stop;

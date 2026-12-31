@@ -9,7 +9,9 @@ import 'cache_exception.dart';
 import 'cache_source.dart';
 import 'cache_stats.dart';
 import 'cancel_token.dart';
+import 'download_task.dart';
 import 'file_lease.dart';
+import 'internal/progress_feed.dart';
 import 'network/downloader.dart';
 import 'tiered/tiered_cache.dart';
 import 'write_outcome.dart';
@@ -116,13 +118,58 @@ final class MediaCache {
     CancelToken? cancel,
   }) async {
     Downloader.checkUrl(url);
+    return _fetch(url, key ?? url.toString(), headers, cancel: cancel);
+  }
+
+  /// Starts what [getOrFetch] does and returns a handle to watch and cancel it.
+  ///
+  /// It shares downloads with [getOrFetch], [prefetch] and other tasks. A
+  /// cached entry completes the task without a request.
+  ///
+  /// Cancelling [cancel] does what [DownloadTask.cancel] does.
+  ///
+  /// Throws an [ArgumentError] for an unusable URL or key. Every other error
+  /// comes through [DownloadTask.result].
+  DownloadTask download(
+    Uri url, {
+    String? key,
+    Map<String, String> headers = const {},
+    CancelToken? cancel,
+  }) {
+    Downloader.checkUrl(url);
+    final name = key ?? url.toString();
+    if (name.isEmpty) {
+      throw ArgumentError.value(name, 'key', 'must not be empty');
+    }
+    final task = TaskController(url);
+    if (cancel != null) task.follow(cancel);
+    // With a task already cancelled this stops before doing anything.
+    unawaited(_fetch(url, name, headers, cancel: task.token, joined: task.watch)
+        .then(task.complete, onError: task.fail));
+    return task;
+  }
+
+  Future<CachedMedia> _fetch(
+    Uri url,
+    String key,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    void Function(ProgressFeed feed)? joined,
+  }) async {
     final sent = Map<String, String>.of(headers);
     final abort = CancelToken();
+    final feed = ProgressFeed();
     final result = await _cache.getOrLoad(
-      key ?? url.toString(),
-      () => _downloader.fetch(url, headers: sent, abort: abort),
+      key,
+      () => _downloader.fetch(url,
+          headers: sent,
+          abort: abort,
+          onProgress: feed.report,
+          onReceived: feed.markBodyReceived),
       cancel: cancel,
       abandoned: abort,
+      progress: feed,
+      joined: joined,
     );
     return CachedMedia._(
       result.bytes,
@@ -198,6 +245,10 @@ final class MediaCache {
     return closed;
   }
 }
+
+/// The layers behind [cache], for tests. It is not exported.
+@visibleForTesting
+TieredCache tieredForTest(MediaCache cache) => cache._cache;
 
 /// [MediaCache.open] with the retry wait and the clock replaced. It is not
 /// exported.

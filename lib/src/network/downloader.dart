@@ -68,10 +68,17 @@ final class Downloader {
   /// [headers] are sent to the origin of [url] only: a redirect elsewhere
   /// drops all of them. Cancelling [abort] ends the request with
   /// [CacheCancelledException].
+  ///
+  /// [onProgress] is given the bytes received and the size, or null, when a
+  /// body starts and after each chunk. A retry starts again from zero.
+  /// [onReceived] is called once, as soon as a body has arrived complete;
+  /// [abort] can no longer stop the request from then on.
   Future<Uint8List> fetch(
     Uri url, {
     Map<String, String> headers = const {},
     CancelToken? abort,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReceived,
   }) async {
     checkUrl(url);
     _checkHeaders(headers);
@@ -80,7 +87,7 @@ final class Downloader {
       // A slot for each attempt, so that a retry wait holds none.
       await _acquire(signal, url);
       try {
-        return await _attempt(url, headers, signal);
+        return await _attempt(url, headers, signal, onProgress, onReceived);
       } on _Transient catch (failure) {
         if (attempt >= config.maxRetries) {
           Error.throwWithStackTrace(failure.error, failure.stack);
@@ -142,6 +149,8 @@ final class Downloader {
     Uri url,
     Map<String, String> headers,
     CancelToken abort,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReceived,
   ) async {
     var target = url;
     var send = headers;
@@ -149,7 +158,7 @@ final class Downloader {
       final response = await _request(target, send, abort, url);
       final status = response.statusCode;
       if (status == 200 || status == 203) {
-        return _body(response, abort, url);
+        return _body(response, abort, url, onProgress, onReceived);
       }
       // Read as a list: value() throws if the header is repeated.
       final locations = response.headers[HttpHeaders.locationHeader];
@@ -273,6 +282,8 @@ final class Downloader {
     HttpClientResponse response,
     CancelToken abort,
     Uri url,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReceived,
   ) {
     final limit = config.maxDownloadBytes;
     final encodings =
@@ -288,6 +299,7 @@ final class Downloader {
       throw CacheTooLargeException(limit: limit, uri: url);
     }
 
+    final total = announced < 0 ? null : announced;
     final result = Completer<Uint8List>();
     final buffer = BytesBuilder(copy: false);
     StreamSubscription<List<int>>? subscription;
@@ -328,6 +340,7 @@ final class Downloader {
         }
         buffer.add(chunk);
         restartIdle();
+        onProgress?.call(buffer.length, total);
       },
       onError: (Object error, StackTrace stack) {
         fail(_Transient.network(error, url, stack), stack);
@@ -347,6 +360,8 @@ final class Downloader {
               StackTrace.current);
         }
         finish();
+        // Here, not later: nothing can abort the request after finish().
+        onReceived?.call();
         result.complete(buffer.takeBytes());
       },
       cancelOnError: true,
@@ -355,6 +370,7 @@ final class Downloader {
     unlisten = abort.listen(() {
       fail(CacheCancelledException(uri: url), StackTrace.current);
     });
+    if (!over) onProgress?.call(0, total);
     return result.future;
   }
 
