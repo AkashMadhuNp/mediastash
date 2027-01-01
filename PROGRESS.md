@@ -68,7 +68,7 @@ Phase 8B (resumable downloads) followed them.
   outlive the cache and do not depend on how the directory is spelled.
 - `close` does not wait for leases. No timers or finalizers release them.
 
-## Test results (31 Dec 2026, Windows)
+## Test results (1 Jan 2027, Windows)
 
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
@@ -76,7 +76,15 @@ Phase 8B (resumable downloads) followed them.
 | `dart test` | 546 passed, none skipped | 546 passed |
 | `dart format` | no changes needed | no changes needed |
 
-- Phase 8B safeguards were also broken on purpose. Five first went unnoticed;
+- Phase 8B final validation, on both versions: the full suite passed 3 times
+  (546 tests each time), and the resume, close, download task, tiered cache and
+  media cache tests passed 25 times in a row (263 tests each time).
+- The last Phase 8B review reproduced two ways to return and store wrong
+  content: bytes kept by date joined to an answer with a new `ETag`, and a retry
+  writing an earlier try's buffered bytes again. Both are fixed, with regression
+  tests. Its randomized stress test is not part of the repository.
+
+- Phase 8B safeguards were also broken on purpose. Some first went unnoticed;
   tests were added until each was caught.
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
 - In Phase 4, the tests also passed with `crypto` 3.0.0 and `path` 1.9.0.
@@ -185,6 +193,26 @@ Phase 8B (resumable downloads) followed them.
   Raising `test` to 1.26.0 did not help. Users of the package are not affected.
 - Not tested on Linux or macOS.
 - Open design points are listed in [doc/design.md](doc/design.md).
+
+### Found by the Phase 8B review, not fixed
+
+All come from reading the code. None was reproduced.
+
+- A connection reset on a range request does not lead to a request without
+  `Range`, as a timeout or a closed connection does. A server that always resets
+  ranges would keep the URL failing until the kept bytes expire or are removed.
+- Room is made by dropping unfinished downloads nobody holds even when the write
+  then cannot fit.
+- Cancelling does not interrupt a space reservation already under way, which
+  can still evict entries.
+- Theoretical, Windows only: after a failed delete, removal can leave a count
+  for a key that a new download already holds, and the disk count stays wrong
+  until those bytes are dropped.
+- A server that sends an `ETag` with a range but not with the whole content
+  costs one extra full download when the bytes were kept by date. The content
+  is still correct.
+- The review found no deadlock, hang, or open file handle or socket left behind.
+  It did not count timers.
 
 ## Remaining tasks
 
