@@ -23,9 +23,9 @@ not the download.
    without waiting for the network. Other callers are unaffected.
 2. The download continues while at least one caller still waits. `prefetch`
    counts as a caller.
-3. When the last caller cancels, the request is aborted, its temporary file is
-   deleted, its slot is freed, and it stops being joinable at once. A later
-   call starts a new download.
+3. When the last caller cancels, the request is aborted, its slot is freed, and
+   it stops being joinable at once. A later call starts a new download, which
+   can go on from the bytes received: see "Resumable downloads".
 4. If the whole body has already arrived, the commit finishes and the entry is
    stored. The cancelled caller still gets the exception.
 5. A token cancelled before the call makes it fail at once, with no lookup and
@@ -286,7 +286,7 @@ returns only a complete, non-empty body with status 200 or 203.
 |---|---|---|
 | 200 or 203 | Content | |
 | 408, 500, 502, 503, 504 | `CacheHttpException` | Yes |
-| Any other status, including 204 and 206 | `CacheHttpException` | No |
+| Any other status, including 204 and a 206 nobody asked for | `CacheHttpException` | No |
 | Cannot connect, or the connection breaks | `CacheNetworkException` | Yes |
 | TLS failure | `CacheNetworkException` | No |
 | No headers within `responseTimeout` | `CacheTimeoutException` | Yes |
@@ -357,8 +357,102 @@ pending ----------------> completed | cancelled | failed
 | Between retries | No further request |
 | The body is complete, or being written | No effect: the task completes |
 
-A download is held in memory, so there is no temporary file until the content is
-complete. The disk write then follows the usual write order.
+A download is held in memory, and may also be kept in `partial/` to resume from.
+The entry is written once the content is complete, in the usual write order.
+
+## Resumable downloads
+
+`lib/src/network/resume.dart` (HTTP rules) and `lib/src/disk/partial_store.dart`
+(kept bytes). The downloader sees only the `PartialBody` interface, so it still
+knows nothing about caching. There is no public API for this.
+
+### What is kept
+
+```
+mediastash-v1/partial/<hash>.part    the bytes received so far
+mediastash-v1/partial/<hash>.meta    format, hash of the URL, validators, size
+```
+
+`<hash>` is that of the key. The metadata holds no key, URL or header: it has a
+SHA-256 of the URL's scheme, host, port and path. The query is left out, so that
+a re-signed URL under the same key can resume; the validators decide whether the
+content is still the same.
+
+The metadata is written once, to `tmp/` and renamed, before any data. The bytes
+are then only appended, so the resume offset is the length of the `.part` file.
+
+A body is kept only if all of these hold:
+
+- The status is 200 and the server does not send `Accept-Ranges: none`.
+- It has a strong `ETag`, or no `ETag` and a `Last-Modified` at least 60 seconds
+  before its `Date`.
+- It is at least 64 KiB, or its size is unknown and that much has arrived.
+- The caller sent no `Range` or `If-` header of their own.
+
+### Resuming
+
+The request carries `Range: bytes=<offset>-` and `If-Range`.
+
+| Answer | Effect |
+|---|---|
+| 206 with a matching `Content-Range` and validators | The rest is appended |
+| 206 with anything else | Kept bytes deleted; asked again without a range |
+| 200 | This response is the content. Kept bytes of the same version stay and are extended past their length; otherwise they are deleted |
+| 416 saying the size is exactly what is kept, with a matching validator | The kept bytes are the content |
+| Any other 416, or 412 | Kept bytes deleted; asked again without a range |
+| 404 or 410 | Kept bytes deleted; the error reaches the caller |
+| Any other error status | Asked again without a range: a success replaces the kept bytes; an error keeps them and reaches the caller, after any retries |
+| A connection closed or a timeout before an answer, or a 206 that fails before any byte | Retried with the range; the last try asks without it |
+
+A 206 matches if its range starts at the offset and ends at the last byte, the
+size equals the one recorded, `Content-Length` (if given) equals the range, the
+validator sent in `If-Range` comes back unchanged and no other one differs.
+Bytes kept by their date alone match only an answer without any `ETag`; the
+same holds for a 416 and a 200.
+
+Asking without a range cannot lose progress: if that answer is of the same
+version and is cut short, what was kept is still there. A server that never
+answers a range costs one extra timeout on each such download.
+
+### When bytes are kept or dropped
+
+| Event | Kept bytes |
+|---|---|
+| Last caller cancels, `close`, network failure, timeout, process death | Kept |
+| The body completes | Deleted, before the entry is written |
+| `remove`, `clear`, `put` of the key | Deleted |
+| The body is over `maxDownloadBytes`, compressed or too long | Deleted |
+| 7 days without gaining a byte | Deleted on `open`, `removeExpired` or next use |
+| Room is needed | Deleted, oldest first, before any entry is evicted |
+
+A load superseded by `remove`, `clear` or `put` writes nothing more.
+
+### Ownership
+
+One download at a time may hold the kept bytes of a key. A new one waits for a
+holder that has been cancelled, and then continues from what it left. Beside a
+holder that is still running, which happens only after a removal or a `put`, it
+downloads without keeping anything.
+
+### Disk budget
+
+Kept bytes count against `maxDiskBytes`. A download of known size reserves all
+of it, evicting as the write of the finished content would, so a download that
+is then cancelled can have evicted entries for nothing. Unknown sizes use free
+space only. If there is no room, or the disk fails, the download goes on without
+keeping anything; that failure is not reported.
+
+The space a running download holds cannot be taken by others, so while large
+downloads run, `put` of another key can answer `full`, and their content can fail
+to be stored. A write waits for cancelled downloads to give theirs back.
+
+### Failure modes not covered
+
+- **Power loss** can leave a `.part` file of the right length with wrong bytes.
+  Only sizes are checked, as for entries.
+- **A server with wrong validators** (the same strong `ETag` for different
+  content) would have its two versions joined.
+- A download is still held in memory as well, up to `maxDownloadBytes`.
 
 ## File leases
 

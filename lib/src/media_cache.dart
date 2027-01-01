@@ -9,6 +9,7 @@ import 'cache_exception.dart';
 import 'cache_source.dart';
 import 'cache_stats.dart';
 import 'cancel_token.dart';
+import 'disk/partial_store.dart';
 import 'download_task.dart';
 import 'file_lease.dart';
 import 'internal/progress_feed.dart';
@@ -167,13 +168,17 @@ final class MediaCache {
     final sent = Map<String, String>.of(headers);
     final abort = CancelToken();
     final feed = ProgressFeed();
+    var current = () => false;
     final result = await _cache.getOrLoad(
       key,
       () => _downloader.fetch(url,
           headers: sent,
           abort: abort,
           onProgress: feed.report,
-          onReceived: feed.markBodyReceived),
+          onReceived: feed.markBodyReceived,
+          partial: () =>
+              _cache.claimPartial(key, url, abort: abort, current: current)),
+      starting: (check) => current = check,
       cancel: cancel,
       abandoned: abort,
       progress: feed,
@@ -266,9 +271,10 @@ Future<MediaCache> openForTest({
   CacheConfig? config,
   Duration retryDelay = const Duration(milliseconds: 500),
   DateTime Function() clock = DateTime.now,
+  int resumeFrom = PartialStore.defaultMinBytes,
 }) async {
   final settings = config ?? CacheConfig();
-  final cache =
-      await TieredCache.open(directory, config: settings, clock: clock);
+  final cache = await TieredCache.open(directory,
+      config: settings, clock: clock, resumeFrom: resumeFrom);
   return MediaCache._(cache, Downloader(settings, retryDelay: retryDelay));
 }

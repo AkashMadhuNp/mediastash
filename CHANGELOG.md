@@ -14,6 +14,10 @@ Unreleased.
 - Download tasks: `download` returns a `DownloadTask` with state, progress and
   cancellation.
 - `CacheConfig`, `CacheStats` and the `CacheException` types.
+- Interrupted and cancelled downloads resume with HTTP range requests, also
+  after a restart, for content of 64 KiB or more with a strong validator.
+- Changed by that: unfinished downloads take from `maxDiskBytes` and can cause
+  eviction, and a retry goes on from the bytes received instead of from zero.
 - Fixed: `close` while a request was still connecting could raise an unhandled
   `SocketException` or `HandshakeException`, if the request had been started in
   another error zone.

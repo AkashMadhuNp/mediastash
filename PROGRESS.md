@@ -2,8 +2,8 @@
 
 ## Status (31 Dec 2026)
 
-Phases 1 to 8A are committed and pushed. Phase 8A.1 (the shutdown fix below)
-followed them.
+Phases 1 to 8A and 8A.1 (the shutdown fix below) are committed and pushed.
+Phase 8B (resumable downloads) followed them.
 
 ## Completed phases
 
@@ -73,9 +73,11 @@ followed them.
 | Check | Dart 3.10.8 | Dart 3.5.0 |
 |---|---|---|
 | `dart analyze` | no issues | no issues |
-| `dart test` | 417 passed, none skipped | 417 passed |
-| `dart format` | applied | no changes needed |
+| `dart test` | 546 passed, none skipped | 546 passed |
+| `dart format` | no changes needed | no changes needed |
 
+- Phase 8B safeguards were also broken on purpose. Five first went unnoticed;
+  tests were added until each was caught.
 - Dart 3.5.0 resolves `test` 1.26.3 and `lints` 5.0.0.
 - In Phase 4, the tests also passed with `crypto` 3.0.0 and `path` 1.9.0.
 - Ten safeguards were each broken on purpose in a copy of the source; a test
@@ -110,6 +112,9 @@ followed them.
   to no request, such as an unexpected response on an idle connection, goes to
   it: a guard around the download no longer catches that, and in a command-line
   program with no guard around `open` it ends the process.
+- Phase 8B: resumable downloads with `Range` and `If-Range`, kept in
+  `partial/` beside the entries, with no public API change. Rules and failure
+  modes are in [doc/design.md](doc/design.md).
 - Flushed writes and renames can stall for many seconds on the test machine.
   The tests' hang guard is 30 seconds (`hangLimit`), with a 60 second limit per
   test. It was 5 and 30. Two tests also assumed that file work finishes within a
@@ -140,8 +145,16 @@ followed them.
   after. Found by reading the code.
 - A download cannot go straight to a leased file.
 - A download is held in memory.
-- A cancelled download cannot be resumed; the bytes received are discarded.
-- Progress is in steps, and restarts from zero when a request is retried.
+- Resuming needs a strong validator, 64 KiB and a server that answers ranges.
+  The limits are not configurable.
+- Resuming is tested against a scripted local server only, not a real server or
+  CDN.
+- Kept bytes are checked by size only, and a disk failure while keeping them is
+  not reported.
+- A download whose size is known reserves it at once, and can evict entries and
+  then be cancelled.
+- Content being kept is written to disk twice: as it arrives and as the entry.
+- Progress is in steps, and restarts from zero when a request cannot resume.
 - Compressed responses are refused, `Cache-Control` is ignored, and there is no
   total download time limit.
 - Connection timeout is covered by `responseTimeout` and not tested on its own.
@@ -175,7 +188,6 @@ followed them.
 
 ## Remaining tasks
 
-- Phase 8B: resumable downloads.
 - Phase 8: invalidation and close races.
 - Phase 9: stress tests and benchmarks.
 - Phase 10: example app and documentation.

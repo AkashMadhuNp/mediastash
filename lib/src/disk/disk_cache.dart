@@ -6,14 +6,17 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
 import '../cache_exception.dart';
+import '../cancel_token.dart';
 import '../file_lease.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
+import '../network/resume.dart';
 import '../write_outcome.dart';
 import 'disk_layout.dart';
 import 'disk_metadata.dart';
 import 'disk_recovery.dart';
+import 'partial_store.dart';
 
 export '../file_lease.dart' show CacheFileLease;
 export '../write_outcome.dart';
@@ -83,6 +86,14 @@ final class DiskCache {
 
   /// Leases outlive this instance; see [LeaseBook].
   late final LeaseBook _leases = LeaseBook(_deleteReleased);
+
+  /// Unfinished downloads, which take from the same budget.
+  late final PartialStore partials = PartialStore(
+    _layout,
+    _clock,
+    reserve: _reservePartial,
+    free: () => _freeBytes,
+  );
 
   final Map<String, DiskMetadata> _index = {};
 
@@ -157,7 +168,8 @@ final class DiskCache {
         layout.root,
         layout.entries,
         layout.data,
-        layout.temp
+        layout.temp,
+        layout.partial,
       ]) {
         await _requireAbsentOr(FileSystemEntityType.directory, folder.path);
         await folder.create(recursive: true);
@@ -193,6 +205,7 @@ final class DiskCache {
             in recovered.stuck.entries) {
           cache._markStuck(File(path), size);
         }
+        await cache.partials.load(cache._index.keys.toSet());
         await cache._loadRecency();
         final entries = {
           for (final entry in cache._index.values) entry.dataName,
@@ -274,6 +287,43 @@ final class DiskCache {
     });
   }
 
+  /// A hold on the kept bytes of an unfinished download of [key] from [url], or
+  /// null if nothing may be kept. See [PartialStore.claim].
+  Future<PartialBody?> claimPartial(
+    String key,
+    Uri url, {
+    required CancelToken abort,
+    required bool Function() current,
+  }) async {
+    if (_closing != null) return null;
+    return partials.claim(key, url, abort: abort, current: current);
+  }
+
+  Future<bool> _reservePartial(
+    String key,
+    String hash,
+    int extra,
+    void Function() granted,
+  ) async {
+    if (_closing != null) return false;
+    final active = _ActiveWrite();
+    _writes.add(active);
+    final ticket = _invalidations.begin(key);
+    try {
+      if (await _reserve(hash, extra, active, ticket) != null) return false;
+      // From the writes in progress to the kept bytes, with nothing between.
+      _pendingBytes -= extra;
+      granted();
+      return true;
+    } on CacheClosedException {
+      return false;
+    } finally {
+      _invalidations.release(ticket);
+      _writes.remove(active);
+      active.finished.complete();
+    }
+  }
+
   /// Streams [content] to disk and makes it the entry for [key].
   ///
   /// [ticket] is one taken before the content was requested; without it, only
@@ -297,6 +347,8 @@ final class DiskCache {
       await _space.exclusive(() async {
         _writing[hash] = (_writing[hash] ?? 0) + 1;
       });
+      // Older than what is being written, and its space may be needed.
+      await partials.drop(hash);
       return await _write(hash, content, active, (ticket ?? ownTicket)!,
           expiresAt, expectedLength);
     } finally {
@@ -312,13 +364,17 @@ final class DiskCache {
     }
   }
 
-  /// Removes [key]. Returns whether there was an entry.
+  /// Removes [key], and any unfinished download of it. Returns whether there
+  /// was an entry.
   ///
   /// Writes of [key] already running will store nothing.
   Future<bool> remove(String key) async {
     final hash = _checkedHash(key);
     _invalidations.invalidate(key);
-    return _lock.withKey(hash, () => _drop(hash));
+    return _lock.withKey(hash, () async {
+      await partials.drop(hash);
+      return _drop(hash);
+    });
   }
 
   /// Removes every entry. Writes already running will store nothing.
@@ -326,6 +382,7 @@ final class DiskCache {
     _checkOpen();
     _invalidations.invalidateAll();
     return _lock.exclusive(() async {
+      await partials.dropAll();
       final metas = await _storage('Could not list the cache',
           () => _layout.entries.list(followLinks: false).toList());
       final hashes = {
@@ -353,6 +410,7 @@ final class DiskCache {
   Future<int> removeExpired() async {
     _checkOpen();
     return _lock.exclusive(() async {
+      await partials.removeExpired();
       final now = _clock();
       final stale = [
         for (final MapEntry(:key, :value) in _index.entries)
@@ -382,6 +440,7 @@ final class DiskCache {
     }
     await Future.wait([for (final write in writes) write.finished.future]);
     await _lock.exclusive(() async {
+      await partials.close();
       for (final hash in _index.keys.toList()) {
         await _writeRecency(hash);
       }
@@ -490,6 +549,7 @@ final class DiskCache {
       _stuckBytes -
       _removingBytes -
       _pendingBytes -
+      partials.bytes -
       _leases.retiredBytes;
 
   /// Reserves [length] bytes, evicting if needed. Returns why it could not, or
@@ -523,10 +583,13 @@ final class DiskCache {
   Future<void> _makeRoom(
       int length, _ActiveWrite active, WriteTicket ticket) async {
     await _retryStuck();
+    // Unfinished downloads nobody is working on go before any entry.
+    bool wanted() => length > _freeBytes && !active.aborted && ticket.isValid;
+    if (wanted()) await partials.waitForEnding();
+    await partials.dropIdle(() => !wanted());
     final tried = <String>{};
     final usedOnce = <String>{};
     var evicted = false;
-    bool wanted() => length > _freeBytes && !active.aborted && ticket.isValid;
     while (wanted()) {
       var evictable = 0;
       for (final MapEntry(:key, :value) in _index.entries) {

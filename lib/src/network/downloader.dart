@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import '../cache_config.dart';
 import '../cache_exception.dart';
 import '../cancel_token.dart';
+import 'resume.dart';
 
 /// Fetches one resource over HTTP into memory. It knows nothing about caching.
 ///
@@ -23,6 +24,16 @@ final class Downloader {
 
   static const _redirects = {301, 302, 303, 307, 308};
   static const _retryStatuses = {408, 500, 502, 503, 504};
+
+  /// Headers with which a caller takes over what [fetch] would do to resume.
+  static const _conditions = {
+    'range',
+    'if-range',
+    'if-match',
+    'if-none-match',
+    'if-modified-since',
+    'if-unmodified-since',
+  };
 
   /// Limits and timeouts.
   final CacheConfig config;
@@ -84,8 +95,13 @@ final class Downloader {
   /// drops all of them. Cancelling [abort] ends the request with
   /// [CacheCancelledException].
   ///
+  /// [partial] claims the place where an unfinished body is kept. With one, a
+  /// retry or a later call asks only for what is missing, if the server allows
+  /// it. It is not used if [headers] hold a range or a condition.
+  ///
   /// [onProgress] is given the bytes received and the size, or null, when a
-  /// body starts and after each chunk. A retry starts again from zero.
+  /// body starts and after each chunk. It starts from the bytes that were kept,
+  /// and from zero when nothing was.
   /// [onReceived] is called once, as soon as a body has arrived complete;
   /// [abort] can no longer stop the request from then on.
   Future<Uint8List> fetch(
@@ -94,15 +110,42 @@ final class Downloader {
     CancelToken? abort,
     void Function(int received, int? total)? onProgress,
     void Function()? onReceived,
+    Future<PartialBody?> Function()? partial,
   }) async {
     checkUrl(url);
     _checkHeaders(headers);
     final signal = abort ?? CancelToken();
+    final conditional =
+        headers.keys.any((name) => _conditions.contains(name.toLowerCase()));
+    final kept = partial == null || conditional ? null : await partial();
+    try {
+      return await _fetch(url, headers, signal, onProgress, onReceived, kept);
+    } finally {
+      // Awaited, so that what is kept is on disk and counted by the time the
+      // download has failed. A caller that cancelled was answered already.
+      await kept?.release();
+    }
+  }
+
+  Future<Uint8List> _fetch(
+    Uri url,
+    Map<String, String> headers,
+    CancelToken signal,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReceived,
+    PartialBody? kept,
+  ) async {
     for (var attempt = 0;; attempt++) {
       // A slot for each attempt, so that a retry wait holds none.
       await _acquire(signal, url);
       try {
-        return await _attempt(url, headers, signal, onProgress, onReceived);
+        // Null when kept bytes turned out to be useless and were dropped.
+        for (;;) {
+          final body = await _attempt(
+              url, headers, signal, onProgress, onReceived, kept,
+              lastTry: attempt >= config.maxRetries);
+          if (body != null) return body;
+        }
       } on _Transient catch (failure) {
         if (attempt >= config.maxRetries) {
           Error.throwWithStackTrace(failure.error, failure.stack);
@@ -159,26 +202,93 @@ final class Downloader {
     if (abort.isCancelled) throw CacheCancelledException(uri: url);
   }
 
-  /// One try, following redirects.
-  Future<Uint8List> _attempt(
+  /// One try, following redirects. It asks for the rest of what is [kept], if
+  /// anything is, and returns null if that cannot be joined to what the server
+  /// has, having dropped it.
+  Future<Uint8List?> _attempt(
     Uri url,
     Map<String, String> headers,
     CancelToken abort,
     void Function(int received, int? total)? onProgress,
     void Function()? onReceived,
-  ) async {
+    PartialBody? kept, {
+    required bool lastTry,
+    bool ranged = true,
+  }) async {
     var target = url;
     var send = headers;
+    // Or an earlier try's bytes, still being written, would be missed.
+    await kept?.settle();
+    final offset = ranged ? kept?.length ?? 0 : 0;
+    final version = offset > 0 ? kept!.validators : null;
+    final range = version == null
+        ? const <String, String>{}
+        : {
+            HttpHeaders.rangeHeader: 'bytes=$offset-',
+            HttpHeaders.ifRangeHeader: version.ifRange,
+          };
     for (var hop = 0;; hop++) {
-      final response = await _request(target, send, abort, url);
+      final HttpClientResponse response;
+      try {
+        response = await _request(target, {...send, ...range}, abort, url);
+      } on _Transient catch (failure) {
+        // A server or proxy may hang up on a range, or never answer it, rather
+        // than refuse it.
+        final error = failure.error;
+        final hungUp =
+            error is CacheNetworkException && error.cause is HttpException;
+        if (version == null ||
+            !lastTry ||
+            !(hungUp || error is CacheTimeoutException)) {
+          rethrow;
+        }
+        return _attempt(url, headers, abort, onProgress, onReceived, kept,
+            lastTry: lastTry, ranged: false);
+      }
       final status = response.statusCode;
+      if (version != null && (status == 206 || status == 416)) {
+        try {
+          return await _rest(response, version, kept!, offset, abort, url,
+              onProgress, onReceived);
+        } on _Transient {
+          // Headers and then nothing is a server not answering the range too.
+          await kept!.settle();
+          if (!lastTry || kept.length > offset) rethrow;
+          return _attempt(url, headers, abort, onProgress, onReceived, kept,
+              lastTry: lastTry, ranged: false);
+        }
+      }
+      if (version != null && status == 412) {
+        _drop(response);
+        await kept!.discard();
+        return null;
+      }
       if (status == 200 || status == 203) {
-        return _body(response, abort, url, onProgress, onReceived);
+        final held = await _keep(response, status, kept);
+        if (abort.isCancelled) {
+          _drop(response);
+          throw CacheCancelledException(uri: url);
+        }
+        // A kept size stands in for one this answer does not announce.
+        return _body(response, abort, url, onProgress, onReceived,
+            kept: kept,
+            held: held,
+            size: held > 0 && response.contentLength < 0 ? kept!.total : null);
       }
       // Read as a list: value() throws if the header is repeated.
       final locations = response.headers[HttpHeaders.locationHeader];
       _drop(response);
+      final gone = status == 404 || status == 410;
+      if (gone) await kept?.discard();
       if (!_redirects.contains(status) || locations == null) {
+        // The range may be what is refused, so the whole is asked for before
+        // giving up. What is kept stays until a whole answer replaces it.
+        if (version != null &&
+            !gone &&
+            (lastTry || !_retryStatuses.contains(status))) {
+          return _attempt(url, headers, abort, onProgress, onReceived, kept,
+              lastTry: lastTry, ranged: false);
+        }
         final error = CacheHttpException(status, uri: url);
         if (_retryStatuses.contains(status)) {
           throw _Transient(error, StackTrace.current);
@@ -197,6 +307,102 @@ final class Downloader {
       if (next.origin != target.origin) send = const {};
       target = next;
     }
+  }
+
+  /// Sets up keeping the body of a whole response. Returns how many of its
+  /// first bytes are kept already: what was kept stays if this is the version it
+  /// was taken from, or this answer could be cut short and lose it. Otherwise it
+  /// is dropped.
+  Future<int> _keep(
+      HttpClientResponse response, int status, PartialBody? kept) async {
+    if (kept == null) return 0;
+    final accepts =
+        response.headers[HttpHeaders.acceptRangesHeader] ?? const [];
+    final announced = response.contentLength;
+    final version = Validators.of(response.headers);
+    if (status != 200 ||
+        version == null ||
+        accepts.any((value) => value.trim().toLowerCase() == 'none') ||
+        announced > config.maxDownloadBytes ||
+        _isCompressed(response)) {
+      await kept.discard();
+      return 0;
+    }
+    final held = kept.length;
+    final recorded = kept.total;
+    final total = announced < 0 ? recorded : announced;
+    if (held > 0 &&
+        kept.validators!.matches(response.headers) &&
+        (recorded == null || total == recorded) &&
+        (total == null || total >= held)) {
+      await kept.resume(total);
+      return held;
+    }
+    await kept.begin(version, announced < 0 ? null : announced);
+    return 0;
+  }
+
+  /// The answer to a request for the rest of the kept bytes. Null if it cannot
+  /// be joined to them, after dropping them.
+  Future<Uint8List?> _rest(
+    HttpClientResponse response,
+    Validators version,
+    PartialBody kept,
+    int offset,
+    CancelToken abort,
+    Uri url,
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReceived,
+  ) async {
+    Future<Null> restart() async {
+      _drop(response);
+      await kept.discard();
+      return null;
+    }
+
+    final range = ContentRange.of(response.headers);
+    final recorded = kept.total;
+    if (range == null ||
+        (recorded != null && range.total != recorded) ||
+        range.total > config.maxDownloadBytes ||
+        !version.matches(response.headers)) {
+      return restart();
+    }
+    if (response.statusCode == 416) {
+      // Everything had arrived, and only storing it was left to do.
+      if (range.first != null || range.total != offset) return restart();
+      _drop(response);
+      final bytes = await kept.read();
+      await kept.discard();
+      if (bytes == null) return null;
+      if (abort.isCancelled) throw CacheCancelledException(uri: url);
+      onProgress?.call(bytes.length, bytes.length);
+      onReceived?.call();
+      return bytes;
+    }
+    final announced = response.contentLength;
+    if (range.first != offset ||
+        range.last != range.total - 1 ||
+        (announced >= 0 && announced != range.total - offset) ||
+        _isCompressed(response)) {
+      return restart();
+    }
+    final prefix = await kept.read();
+    if (prefix == null || prefix.length != offset) return restart();
+    await kept.resume(range.total);
+    if (abort.isCancelled) {
+      _drop(response);
+      throw CacheCancelledException(uri: url);
+    }
+    return _body(response, abort, url, onProgress, onReceived,
+        kept: kept, prefix: prefix, size: range.total);
+  }
+
+  static bool _isCompressed(HttpClientResponse response) {
+    const uncompressed = {'', 'identity'};
+    final encodings =
+        response.headers[HttpHeaders.contentEncodingHeader] ?? const [];
+    return encodings.any((e) => !uncompressed.contains(e.trim().toLowerCase()));
   }
 
   /// Where [location], sent by [from], leads. [url] is what was asked for.
@@ -293,23 +499,26 @@ final class Downloader {
     return result.future;
   }
 
-  /// Reads the whole body, within the size and idle limits.
+  /// Reads the whole body, within the size and idle limits. It follows [prefix]
+  /// in a content [size] long, when it is the rest of an earlier one. The first
+  /// [held] bytes it brings are kept already.
   Future<Uint8List> _body(
     HttpClientResponse response,
     CancelToken abort,
     Uri url,
     void Function(int received, int? total)? onProgress,
-    void Function()? onReceived,
-  ) {
+    void Function()? onReceived, {
+    PartialBody? kept,
+    Uint8List? prefix,
+    int? size,
+    int held = 0,
+  }) {
     final limit = config.maxDownloadBytes;
-    final encodings =
-        response.headers[HttpHeaders.contentEncodingHeader] ?? const [];
-    const uncompressed = {'', 'identity'};
-    if (encodings.any((e) => !uncompressed.contains(e.trim().toLowerCase()))) {
+    if (_isCompressed(response)) {
       _drop(response);
       throw CacheNetworkException('The response is compressed', uri: url);
     }
-    final announced = response.contentLength;
+    final announced = size ?? response.contentLength;
     if (announced > limit) {
       _drop(response);
       throw CacheTooLargeException(limit: limit, uri: url);
@@ -318,6 +527,7 @@ final class Downloader {
     final total = announced < 0 ? null : announced;
     final result = Completer<Uint8List>();
     final buffer = BytesBuilder(copy: false);
+    if (prefix != null) buffer.add(prefix);
     StreamSubscription<List<int>>? subscription;
     Timer? idle;
     void Function()? unlisten;
@@ -351,10 +561,22 @@ final class Downloader {
       (chunk) {
         if (over) return;
         if (chunk.length > limit - buffer.length) {
+          unawaited(kept?.discard());
           return fail(CacheTooLargeException(limit: limit, uri: url),
               StackTrace.current);
         }
+        // Only a range can be longer than announced; dart:io sees to the rest.
+        if (size != null && chunk.length > size - buffer.length) {
+          unawaited(kept?.discard());
+          return fail(
+              CacheNetworkException('The response is too long', uri: url),
+              StackTrace.current);
+        }
+        final before = buffer.length;
         buffer.add(chunk);
+        if (buffer.length > held) {
+          kept?.add(before >= held ? chunk : chunk.sublist(held - before));
+        }
         restartIdle();
         onProgress?.call(buffer.length, total);
       },
@@ -378,7 +600,14 @@ final class Downloader {
         finish();
         // Here, not later: nothing can abort the request after finish().
         onReceived?.call();
-        result.complete(buffer.takeBytes());
+        final bytes = buffer.takeBytes();
+        // Dropped before the content is stored, so it is not counted twice.
+        kept == null
+            ? result.complete(bytes)
+            : kept
+                .discard()
+                .whenComplete(() => result.complete(bytes))
+                .ignore();
       },
       cancelOnError: true,
     );
@@ -386,7 +615,7 @@ final class Downloader {
     unlisten = abort.listen(() {
       fail(CacheCancelledException(uri: url), StackTrace.current);
     });
-    if (!over) onProgress?.call(0, total);
+    if (!over) onProgress?.call(prefix?.length ?? 0, total);
     return result.future;
   }
 

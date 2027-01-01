@@ -83,7 +83,8 @@ abstract interface class DownloadTask {
   /// The current [progress] on listening, then each change, ending when the
   /// task finishes. It carries no errors: see [result] and [state].
   ///
-  /// It may be listened to more than once. A retry starts again from zero.
+  /// It may be listened to more than once. A download that goes on from kept
+  /// bytes counts them; one that cannot starts from zero, a retry included.
   Stream<DownloadProgress> get progressUpdates;
 
   /// The content, as [MediaCache.getOrFetch] returns it, or its error.

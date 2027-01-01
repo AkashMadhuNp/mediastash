@@ -10,11 +10,13 @@ import '../cache_source.dart';
 import '../cache_stats.dart';
 import '../cancel_token.dart';
 import '../disk/disk_cache.dart';
+import '../disk/partial_store.dart';
 import '../internal/cache_entry.dart';
 import '../internal/invalidation_tracker.dart';
 import '../internal/key_lock.dart';
 import '../internal/progress_feed.dart';
 import '../memory/memory_cache.dart';
+import '../network/resume.dart';
 
 /// The answer to [TieredCache.getOrLoad].
 ///
@@ -62,6 +64,7 @@ final class TieredCache {
     CacheConfig? config,
     Clock clock = DateTime.now,
     @visibleForTesting Clock? memoryClock,
+    int resumeFrom = PartialStore.defaultMinBytes,
   }) async {
     final settings = config ?? CacheConfig();
     final memory = MemoryCache(
@@ -73,12 +76,23 @@ final class TieredCache {
       maxBytes: settings.maxDiskBytes,
       clock: clock,
     );
+    disk.partials.minBytes = resumeFrom;
     return TieredCache._(memory, disk, settings.ttl, clock);
   }
 
   /// The disk layer, for tests.
   @visibleForTesting
   DiskCache get disk => _disk;
+
+  /// A hold on the kept bytes of an unfinished download. See
+  /// [DiskCache.claimPartial].
+  Future<PartialBody?> claimPartial(
+    String key,
+    Uri url, {
+    required CancelToken abort,
+    required bool Function() current,
+  }) =>
+      _disk.claimPartial(key, url, abort: abort, current: current);
 
   /// Counts and sizes at this moment.
   CacheStats get stats => CacheStats(
@@ -167,6 +181,9 @@ final class TieredCache {
   ///
   /// [progress] is likewise fed by this caller's own [load]. [joined] is given
   /// the feed of whichever load this caller waits for, if it waits for one.
+  ///
+  /// [starting] is called just before this caller's own [load], with a check
+  /// that turns false once [put], [remove], [clear] or [close] supersede it.
   Future<CacheResult> getOrLoad(
     String key,
     Future<Uint8List> Function() load, {
@@ -174,6 +191,7 @@ final class TieredCache {
     CancelToken? abandoned,
     ProgressFeed? progress,
     void Function(ProgressFeed feed)? joined,
+    void Function(bool Function() current)? starting,
   }) async {
     _check(key);
     if (cancel != null && cancel.isCancelled) {
@@ -192,7 +210,7 @@ final class TieredCache {
       flight = _Load(abandoned, progress ?? ProgressFeed());
       _inFlight[key] = flight;
       _waiting.add(flight);
-      unawaited(_run(key, flight, load));
+      unawaited(_run(key, flight, load, starting));
     }
     joined?.call(flight.progress);
     try {
@@ -330,6 +348,7 @@ final class TieredCache {
     String key,
     _Load flight,
     Future<Uint8List> Function() load,
+    void Function(bool Function() current)? starting,
   ) async {
     // Taken before anything is awaited, so no later change can be missed.
     final ticket = _loads.begin(key);
@@ -346,6 +365,7 @@ final class TieredCache {
       }
       if (_closed || flight.abandoned) return;
 
+      starting?.call(() => ticket.isValid);
       // Copied once, so that the loader's buffer is not shared with callers.
       final bytes = Uint8List.fromList(await load()).asUnmodifiableView();
       flight.loaded = true;

@@ -19,6 +19,7 @@ final class DiskLayout {
 
   static final _metaName = RegExp(r'^([0-9a-f]{64})\.meta$');
   static final _dataName = RegExp(r'^([0-9a-f]{64})-[0-9a-f]{16}\.data$');
+  static final _partialName = RegExp(r'^([0-9a-f]{64})\.(?:part|meta)$');
   static final _tempName = RegExp(r'^[0-9a-f]{64}-[0-9a-f]{16}\.tmp$');
 
   final Random _random = Random.secure();
@@ -34,6 +35,9 @@ final class DiskLayout {
 
   /// Files still being written.
   late final Directory temp = Directory(p.join(root.path, 'tmp'));
+
+  /// Unfinished downloads.
+  late final Directory partial = Directory(p.join(root.path, 'partial'));
 
   /// Held locked while the cache is open.
   late final File lockFile = File(p.join(root.path, '.lock'));
@@ -62,6 +66,11 @@ final class DiskLayout {
   /// The hash in a data file name, or null if the name is not ours.
   static String? hashOfDataName(String name) =>
       _dataName.firstMatch(name)?.group(1);
+
+  /// The hash in the name of a file of an unfinished download, or null if the
+  /// name is not ours.
+  static String? hashOfPartialName(String name) =>
+      _partialName.firstMatch(name)?.group(1);
 
   /// Whether [name] is one of our temporary files.
   static bool isTempName(String name) => _tempName.hasMatch(name);

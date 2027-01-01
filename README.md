@@ -126,7 +126,8 @@ Progress:
 - A known size is reported in steps of at least 1%, an unknown one in steps of
   at least 64 KiB, so it can trail what has arrived.
 - On completion `received` and `total` both equal the content's length.
-- A retried request starts again from zero.
+- A download that resumes starts from the bytes already kept; one that cannot
+  starts again from zero.
 
 Cancelling:
 
@@ -139,8 +140,9 @@ Cancelling:
   can still fail. On a finished task it does nothing either.
 - Tasks and calls for one key share a download. Cancelling yours leaves the
   others alone; the request is aborted only when nobody is waiting.
-- Nothing incomplete is ever cached. A cancelled task never causes a new entry,
-  though another caller sharing the download still can.
+- Nothing incomplete is ever served. A cancelled task never causes a new entry,
+  though another caller sharing the download still can. The bytes received may
+  be kept to [resume](#resuming) from.
 - An existing entry is never removed by cancelling.
 
 The two ways of fetching differ once the whole response has arrived:
@@ -152,6 +154,35 @@ The two ways of fetching differ once the whole response has arrived:
 
 A `completed` task has the content. That does not mean it is on disk: check
 `isCached`.
+
+### Resuming
+
+A download that is interrupted, or that every caller cancels, goes on from where
+it stopped the next time it is asked for, also after a restart. There is nothing
+to call: `getOrFetch`, `prefetch` and `download` all do it, and so do retries.
+
+It needs all of these, and otherwise downloads from the start:
+
+- The server sends a strong `ETag`, or no `ETag` and a `Last-Modified` at least
+  a minute older than its `Date`, and answers range requests.
+- The content is at least 64 KiB.
+- You pass no `Range` or `If-` header of your own.
+- The key is the same, and so are the URL's scheme, host, port and path. The
+  query may differ, so a re-signed URL resumes under its `key`.
+
+The request then carries `Range` and `If-Range`. Bytes are appended only to a
+response that proves to be of the same version; content that changed is
+downloaded whole.
+
+Kept bytes count against `maxDiskBytes`. A download of known size reserves all
+of it, so it can evict entries even if it is then cancelled. They are dropped
+first when room is needed, after 7 days, and by `remove`, `clear` and `put`.
+While a download runs its space is taken, so a `put` of something else can answer
+`full`.
+`stats` does not include them.
+
+Only sizes are checked. A power cut can leave wrong bytes in a kept file, and a
+server that sends one `ETag` for two different contents would have them joined.
 
 ### When content is not cached
 
@@ -248,12 +279,13 @@ strings and user info.
   gap in the body. There is no total time limit.
 - Connection errors, timeouts and statuses 408, 500, 502, 503 and 504 are
   retried twice by default.
-- `Cache-Control` and `ETag` are ignored; expiry comes from `ttl`.
+- `Cache-Control` is ignored and entries are never revalidated; expiry comes
+  from `ttl`. `ETag` is used only to resume.
 
 ## Not yet
 
-Downloading straight to a file, resumed downloads, HLS, widgets and web
-support.
+Downloading straight to a file, parallel range requests, background downloads,
+HLS, widgets and web support.
 
 The rules behind the behaviour are in [doc/design.md](doc/design.md).
 
